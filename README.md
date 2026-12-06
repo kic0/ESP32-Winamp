@@ -1,2 +1,260 @@
-# ESP32-Winamp
-Winamp inspired MP3 player on a ESP32 "CYD" board
+# Winamp ESP32 CYD
+
+An authentic, high-fidelity recreation of the legendary **Winamp 2.x** MP3 and WAV music player running on the **ESP32-2432S028 / ESP32-32E (E32R28T)** 2.8" development board (popularly known as the **"Cheap Yellow Display"** or **CYD**).
+
+Combining the classic 1990s desktop audio aesthetic with modern portable embedded features, this project drives the onboard 2.8" 320×240 color TFT display, resistive touchscreen, MicroSD card reader, and onboard 1S LiPo battery circuit to stream 44.1 kHz 16-bit stereo audio over Bluetooth A2DP to wireless speakers, soundbars, or headphones — including a pocket-safe lock mode with Bluetooth AVRCP remote control support.
+
+---
+
+## Key Features
+
+### Classic Winamp 2.x Interface
+- **Authentic Winamp 2.x Skin Graphics:** Custom 320×240 CYD UI built from classic Winamp skin assets (`winamp_skin.h`), with zero-gap titlebars, bevels, and aligned controls.
+- **Customizable 5-Second Boot Splash Screen:** Displays a full-screen 320×240 splash image from `/data/splash.bmp` (or `/data/boot.bmp`, `/data/splash.bin`, `/data/splash.raw`) while preloading the `/mp3` library index in the background, with instant tap or `BOOT` button early-dismiss.
+- **16-Band Real-Time Spectrum Analyzer:** Centered spectrum visualizer computed directly from the decoded PCM audio stream with classic decaying peak dots.
+- **Neon-Green 7-Segment LED Timer:** Classic Winamp elapsed-time clock (`MM:SS`) with play/pause status indicator.
+- **Structured 2-Box LCD Readout:**
+  - **Box 1 (Top Marquee):** Scrolling neon-green track title (`Track#. Artist - Song Title`).
+  - **Box 2 (Album & Specs):** Active album name above real-time audio specs (`kbps`, `kHz`, `MP3`/`WAV`) and the 3D **`[★ FAV]`** toggle button.
+- **Interactive Progress Seeker Bar:** Full-width touch-scrubbable position bar with classic Winamp thumb handle.
+- **6-Button Transport Bar:**
+  - `|<<` : Previous track (respects Shuffle order)
+  - `> / ||` : Toggle Play / Pause (preserves playback position)
+  - `[]` : Stop playback and reset time to `0:00`
+  - `>>|` : Next track (respects Shuffle order)
+  - `⏏` : Winamp **Eject** — returns directly to Album selection (or Artists when playing Favourites)
+  - `SHUF` : Toggle **Shuffle Mode** (enabled by default for Favourites)
+- **5-Row Player Playlist Window:** Displays 5 visible tracks with track numbers, `★` favourite markers, and direct tap-to-play.
+- **8-Row Browsing Lists with Auto-Marquee:** Artists, Albums, and Bluetooth Discovery screens show 8 rows simultaneously with smooth horizontal marquee scrolling on long selected titles.
+- **Unified Metallic Footer (All Screens):**
+  - **Left:** Bluetooth icon + connected speaker name.
+  - **Center:** Hardware ADC battery gauge + percentage (Green `>50%`, Yellow `20–50%`, Red `<20%`) or **`USB`** charging indicator (animated Red → Yellow → Green while charging, static full green at 100%).
+  - **Right:** Ascending triangle volume signal + cyan percentage (`xx%`), tapping opens the interactive Volume Slider Overlay.
+
+### Audio Engine, Library & Performance
+- **High-Fidelity Dual-Format Playback:** Fast integer Helix MP3 decoder ([`arduino-libhelix`](https://github.com/pschatzmann/arduino-libhelix), 64–320 kbps CBR/VBR, mono or stereo, automatic real-time integer resampling for non-44.1 kHz files such as 48 kHz / 32 kHz / 22.05 kHz, and instant ID3v2 cover-art skipping) plus native uncompressed 16-bit PCM WAV streaming over Bluetooth A2DP Source ([`ESP32-A2DP`](https://github.com/pschatzmann/ESP32-A2DP)) at 44.1 kHz 16-bit stereo.
+- **Bluetooth AVRCP Remote Controls:** Supports remote Play/Pause, Next/Previous track, and Volume Up/Down/Absolute Volume from connected Bluetooth headphones or speakers — even while the screen is asleep or in Pocket Mode.
+- **Stutter-Free Audio & Low Heap Footprint:**
+  - Runs at full **240 MHz** dual-core CPU clock for reliable simultaneous MP3 decoding, A2DP SBC encoding, and SD SPI transfers.
+  - Zero-copy **4,096-sample PCM ring buffer** fed in 128-byte MP3 slices (guaranteeing at most one decoded MP3 frame per write at any bitrate with zero dropped samples), persistent `PersistentMP3Decoder` allocation (zero per-track heap fragmentation), and non-blocking audio-friendly SD refill throttling during folder browsing.
+- **Preloaded Compact RAM Music Index:** During the 5-second boot splash screen, all artists and albums under `/mp3` are indexed once into a contiguous flat `char` pool (~2 KB RAM total), enabling instant zero-SD-access Artist/Album browsing with no `.dat` cache files needed.
+- **Favourites Playlist & Hashed Lookup:**
+  - Pinned **"Favourites"** entry permanently anchored at index 0 of the Artists screen, defaulting to Shuffle playback.
+  - Tap **`[★ FAV]`** on the Player screen to add or remove the current song in `/data/favourites.txt` without duplicating audio files.
+  - Uses compact 4-byte case-insensitive FNV-1a path hashes in RAM (~260 bytes for 65 songs) for instant favourite status checks.
+- **Strictly Scoped MicroSD Storage (Zero-SPIFFS / Zero-NVS):** Only touches `/data` (system config/assets) and `/mp3` (music library). Multi-speaker Bluetooth pairing history is saved in `/data/bt_devices.txt` (up to 10 devices).
+- **UTF-8 Transliteration & Natural Sorting:** Automatically transliterates Portuguese and European accented characters (`ã, á, à, â, õ, ó, é, í, ú, ç, ñ`, etc.) to clean display ASCII while keeping original UTF-8 paths on SD, and sorts tracks naturally (`1, 2, ..., 9, 10, 11`).
+
+### Portability, Pocket Mode & Battery Management
+- **Pocket Mode (`BOOT` Button / GPIO 0):**
+  - Press the onboard `BOOT` button at any time to lock the player into **Pocket Mode**: puts the ILI9341 LCD driver IC to sleep (`0x10`), turns off the backlight (`0%`), and disables touchscreen polling completely so pocket touches never interrupt playback.
+  - Bluetooth AVRCP headphone/speaker controls continue working silently while locked.
+  - Press `BOOT` again to wake the display and unlock touch.
+- **Two-Stage Automatic Display Power Saving:**
+  - **Active:** Backlight at **75%** duty cycle (5 kHz LEDC hardware PWM).
+  - **30s Idle:** Dims to **40%** brightness.
+  - **60s Idle:** Issues ILI9341 Sleep In (`0x10`) and turns backlight completely off (**0%**) while audio continues uninterrupted. Tap anywhere to wake cleanly without activating underlying buttons.
+- **Hardware Battery ADC & Smart USB Charging Detection:**
+  - Reads the **ESP32-32E (E32R28T)** onboard `100 kΩ / 100 kΩ` `BAT_ADC` voltage divider on **GPIO 34 (`ADC1_CH6`)** using factory eFuse ADC calibration (`analogReadMilliVolts()`).
+  - Infers USB charging vs. battery discharge reliably without a dedicated VBUS sense pin using a `+40 mV` (3s) plug-in jump check, `+16 mV` (8s) steady-climb detector, load-decrease rebound cooldown (`+100 mV` override), TP4054 full-charge standby relaxation handling (`4170 mV` full / `4090 mV` floor), and backlight wake-sag verification.
+  - Tapping the footer battery icon while charging peeks your live percentage (e.g., `80%`) for 5 seconds without stopping the charging animation; while on battery, it forces an immediate fresh ADC reading.
+- **Quiescent Power Optimizations:** Onboard RGB LED (`GPIO 22 / 16 / 17`) held `HIGH` (OFF), onboard FM8002E speaker amplifier placed into `< 1 µA` hardware shutdown (`GPIO 4` held `HIGH`), and DAC audio input (`GPIO 26`) grounded (`LOW`) on boot. Expect roughly **10–12 hours** of playback on a 2000 mAh 1S LiPo when used primarily in Pocket Mode.
+
+---
+
+## Screenshots & User Interface
+
+| Boot Splash Screen | Main Player Screen |
+| :---: | :---: |
+| <img src="docs/images/00_splash_screen_2x.png" width="380" alt="Boot Splash Screen" /> | <img src="docs/images/01_player_screen_2x.png" width="380" alt="Main Player Screen" /> |
+| *5-second startup splash loaded from `/data/splash.bmp` while preloading `/mp3` into RAM* | *Winamp 2.x interface with 16-band visualizer, LED timer, `[★ FAV]`, 6 transport buttons, and 5-row playlist* |
+
+| Artist Selection | Album Selection |
+| :---: | :---: |
+| <img src="docs/images/02_artist_selection_2x.png" width="380" alt="Artist Selection" /> | <img src="docs/images/03_album_selection_2x.png" width="380" alt="Album Selection" /> |
+| *8-row artist browser with pinned Favourites, auto-marquee, and unified footer* | *Instant zero-SD album browsing from the preloaded RAM index* |
+
+| Bluetooth Discovery | |
+| :---: | :---: |
+| <img src="docs/images/04_bluetooth_discovery_2x.png" width="380" alt="Bluetooth Discovery" /> | |
+| *A2DP device scanner with saved-speaker `★` markers, auto-connect, and delete confirmation* | |
+
+---
+
+## Hardware Architecture & Pinout
+
+To guarantee simultaneous 44.1 kHz stereo Bluetooth streaming, smooth 320×240 rendering, and responsive touch input without bus contention, each peripheral runs on an isolated bus:
+
+```
++-----------------------------------------------------------------------------------+
+|                   ESP32-2432S028 / ESP32-32E (E32R28T CYD)                        |
+|                                                                                   |
+|   +-----------------------+     Hardware HSPI     +---------------------------+   |
+|   |   ESP32 (Dual Core    |---------------------->| 2.8" TFT (ILI9341)        |   |
+|   |   240 MHz)            |   MOSI:13, MISO:12    | 320x240 Color Display     |   |
+|   |                       |   SCK:14, CS:15, DC:2 | Backlight PWM: GPIO 21    |   |
+|   |                       |                       +---------------------------+   |
+|   |                       |     Hardware VSPI     +---------------------------+   |
+|   |                       |---------------------->| Built-in MicroSD Slot     |   |
+|   |                       |   MOSI:23, MISO:19    | FAT32 /data & /mp3        |   |
+|   |                       |   SCK:18, CS:5        +---------------------------+   |
+|   |                       |                                                       |
+|   |                       |   Software Bit-Bang   +---------------------------+   |
+|   |                       |---------------------->| XPT2046 Resistive Touch   |   |
+|   |                       |   DIN:32, DO:39       | Non-blocking 3-sample     |   |
+|   |                       |   CLK:25, CS:33       | median driver (IRQ:36)    |   |
+|   |                       |                       +---------------------------+   |
+|   |   ADC1_CH6 (GPIO 34)  |<-- Onboard 100k/100k BAT_ADC Divider (E32R28T)        |
+|   |   BTN_BOOT (GPIO 0)   |<-- Pocket Mode Toggle & Splash Dismiss                |
+|   +-----------------------+                                                       |
+|                                                                                   |
+|   Power Options:                                                                  |
+|   1. Onboard USB-C / Micro-USB (5V + TP4054 LiPo Charging & Q3 Power Path)        |
+|   2. Onboard 1S 3.7V LiPo Battery JST Port (optional SPST switch on + lead)       |
+|   3. P1 Connector (Pin 1: Regulated 5V VIN, Pin 4: GND — do not combine with USB) |
++-----------------------------------------------------------------------------------+
+```
+
+### Complete Pinout Table
+
+| Peripheral | Signal | ESP32 GPIO | Bus / Mode | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **TFT LCD** | `TFT_MOSI` | **GPIO 13** | Hardware HSPI | Display SPI Data In |
+| | `TFT_MISO` | **GPIO 12** | Hardware HSPI | Display SPI Data Out |
+| | `TFT_SCLK` | **GPIO 14** | Hardware HSPI | Display SPI Clock (40 MHz) |
+| | `TFT_CS` | **GPIO 15** | Hardware HSPI | Display Chip Select |
+| | `TFT_DC` | **GPIO 2** | Output | Data / Command Select |
+| | `TFT_RST` | **-1** | Reset | Tied to ESP32 EN / Reset |
+| | `TFT_BL` | **GPIO 21** | LEDC PWM (5 kHz) | Backlight Control (75% / 40% / 0%) |
+| **MicroSD** | `SD_MOSI` | **GPIO 23** | Hardware VSPI | SD SPI MOSI |
+| | `SD_MISO` | **GPIO 19** | Hardware VSPI | SD SPI MISO |
+| | `SD_SCK` | **GPIO 18** | Hardware VSPI | SD SPI Clock (20 MHz) |
+| | `SD_CS` | **GPIO 5** | Hardware VSPI | MicroSD Chip Select |
+| **Touchscreen** | `TOUCH_MOSI` | **GPIO 32** | Bit-Bang SPI | XPT2046 Data In (`T_DIN`) |
+| | `TOUCH_MISO` | **GPIO 39** | Bit-Bang SPI | XPT2046 Data Out (`T_DO`) |
+| | `TOUCH_CLK` | **GPIO 25** | Bit-Bang SPI | XPT2046 Clock (`T_CLK`) |
+| | `TOUCH_CS` | **GPIO 33** | Bit-Bang SPI | XPT2046 Chip Select (`T_CS`) |
+| | `TOUCH_IRQ` | **GPIO 36** | Input | XPT2046 Touch Interrupt (`T_IRQ`) |
+| **Battery ADC** | `BATTERY_ADC_PIN` | **GPIO 34** | ADC1_CH6 | Onboard 1:2 `BAT_ADC` divider (BT-safe) |
+| **BOOT Button** | `BTN_BOOT` | **GPIO 0** | Input Pullup | Pocket Mode lock/unlock & splash skip |
+| **Power Saving** | `LED_RED/GREEN/BLUE` | **GPIO 22, 16, 17** | Output (`HIGH`) | Onboard RGB LED disabled at boot |
+| | `AUDIO_AMP_SHDN_PIN` | **GPIO 4** | Output (`HIGH`) | FM8002E speaker amp hardware shutdown (`< 1 µA`; also classic CYD Red LED) |
+| | `AUDIO_AMP_PIN` | **GPIO 26** | Output (`LOW`) | DAC2 amp input grounded at boot |
+
+See [`SCHEMATICS.md`](SCHEMATICS.md) for detailed wiring diagrams, battery power-switch wiring, and electrical characteristics.
+
+---
+
+## MicroSD Card Setup & Directory Structure
+
+1. Format your MicroSD card as **FAT32** (32 GB or smaller recommended).
+2. Place system files inside `/data` and music folders strictly inside `/mp3` (`Artist -> Album -> Tracks`). Direct audio files inside an artist folder are also supported and appear under `[Tracks]`:
+   ```
+   /
+   ├── data/
+   │   ├── splash.bmp                     <-- Optional 320x240 boot splash (copy from docs/splash.bmp)
+   │   ├── bt_devices.txt                 <-- Auto-managed saved Bluetooth speakers (up to 10)
+   │   └── favourites.txt                 <-- Auto-managed favourite track paths
+   └── mp3/
+       ├── Daft Punk/
+       │   └── Discovery/
+       │       ├── 01 One More Time.mp3
+       │       ├── 02 Aerodynamic.mp3
+       │       └── 03 Digital Love.mp3
+       ├── Queen/
+       │   └── A Night at the Opera/
+       │       ├── 01 Death on Two Legs.mp3
+       │       └── 04 Bohemian Rhapsody.mp3
+       └── Tool/
+           └── Lateralus/
+               ├── 01 The Grudge.mp3
+               └── 02 Eon Blue Apocalypse.mp3
+   ```
+3. Supported audio formats:
+   - **MP3:** MPEG-1/2 Layer III (up to 320 kbps, 44.1 kHz stereo).
+   - **WAV:** Uncompressed 16-bit PCM WAV.
+
+> **Note:** On boot, the firmware creates `/data` and `/mp3` automatically if missing and never scans or writes outside those two folders.
+
+---
+
+## Touchscreen & Hardware Controls
+
+### 0. Boot Splash Screen (Optional)
+- Displays `/data/splash.bmp` (or `/data/boot.bmp`, `/data/splash.bin`, `/data/splash.raw`) full-screen for 5 seconds while preloading the `/mp3` artist/album index into RAM.
+- Tap the screen or press **`BOOT` (GPIO 0)** to dismiss early.
+- A ready-to-use 320×240 Winamp splash image is included at [`docs/splash.bmp`](docs/splash.bmp).
+
+### 1. Bluetooth Discovery Screen
+- **Saved Devices (`★`):** Remembers up to 10 Bluetooth audio devices in `/data/bt_devices.txt`, pinned at the top with gold stars.
+- **Auto-Connect:** Immediately attempts reconnection to the most recently used speaker on boot; if unavailable, active inquiry automatically connects to any other saved speaker found in range.
+- **Row Tap:** Tap a row to select it; tap the selected row again (or tap `CONNECT`) to connect.
+- **Bottom Bar:** `^ UP`, `v DOWN`, `CONNECT`, `DELETE` / `SURE?` (4-second confirmation for saved devices), `RESCAN`.
+
+### 2. Artists & Albums Selection Screens
+- **Favourites:** Permanently anchored at row 0 of the Artists screen; tapping loads `/data/favourites.txt` and starts playback in Shuffle mode.
+- **Direct Tap:** Tap any artist or album row to open it immediately (Artist → Album switching uses the in-RAM index with zero SD delay).
+- **Bottom Bar:** `^ UP`, `v DOWN`, `SELECT`, `BACK`.
+
+### 3. Player Screen (Now Playing)
+- **Header:** Tap top-left **`WINAMP`** to toggle LCD color inversion; tap the center titlebar to return to Album (or Artist) selection.
+- **Box 1 & Box 2:** Top scrolling marquee (`Track#. Artist - Title`), album name below, audio specs (`kbps`, `kHz`, `MP3`/`WAV`), and **`[★ FAV]`** toggle button (gold when favourited).
+- **Progress Seeker:** Tap anywhere along the seeker bar to jump immediately to that track position.
+- **Transport Bar:** `|<<` (Prev), `> / ||` (Play/Pause), `[]` (Stop), `>>|` (Next), `⏏` (Eject / Back), `SHUF` (Shuffle On/Off).
+- **Playlist Window:** 5 visible track rows — tap any row to play immediately.
+- **Footer:**
+  - **Center Battery Gauge:** Tap while charging to peek live `%` for 5 seconds (keeping the charging animation running); tap while on battery to force a fresh ADC reading.
+  - **Right Volume Readout (`xx%`):** Tap to open the interactive Volume Overlay (`[-]`, drag slider, `[+]`, `[X]`; auto-closes after 5 seconds).
+- **Pocket Mode:** Press the physical **`BOOT`** button to lock/sleep the screen and touch; press **`BOOT`** again to unlock.
+
+---
+
+## Libraries & Dependencies
+
+All external dependencies are declared in [`platformio.ini`](platformio.ini) and installed automatically by PlatformIO:
+
+| Library / Platform | Role | GitHub Repository |
+| :--- | :--- | :--- |
+| **TFT_eSPI** (`^2.5.43`) | High-speed 40 MHz HSPI graphics driver for the 2.8" 320×240 ILI9341 LCD (`LOAD_GLCD` only) | [Bodmer/TFT_eSPI](https://github.com/Bodmer/TFT_eSPI) |
+| **ESP32-A2DP** | Bluetooth Classic A2DP audio source streaming (44.1 kHz 16-bit stereo) & AVRCP remote control | [pschatzmann/ESP32-A2DP](https://github.com/pschatzmann/ESP32-A2DP) |
+| **arduino-libhelix** | Fixed-point integer Helix MP3 decoder (64–320 kbps CBR/VBR) | [pschatzmann/arduino-libhelix](https://github.com/pschatzmann/arduino-libhelix) |
+| **arduino-esp32** (`SD`, `SPI`, ESP-IDF BT) | Core ESP32 Arduino framework, 20 MHz VSPI FAT32 MicroSD driver, LEDC PWM, calibrated ADC, and BT GAP/A2DP/AVRCP APIs | [espressif/arduino-esp32](https://github.com/espressif/arduino-esp32) |
+| **platform-espressif32** (`^6.3.2`) | PlatformIO Espressif 32 build platform & toolchain | [platformio/platform-espressif32](https://github.com/platformio/platform-espressif32) |
+
+*(The XPT2046 resistive touchscreen driver in [`src/cyd_touch.h`](src/cyd_touch.h) and the Winamp classic skin assets in [`src/winamp_skin.h`](src/winamp_skin.h) are self-contained in this repository with no additional third-party dependencies.)*
+
+---
+
+## Building and Flashing
+
+This project is built with [PlatformIO](https://github.com/platformio/platformio-core) using the minimal set of libraries listed above (zero `Preferences`/NVS, zero `SPIFFS`/`LittleFS`).
+
+### Using the Build Script
+```bash
+# Clean and compile firmware
+./build.sh
+
+# Clean, compile, and flash over USB
+./build.sh --flash
+
+# Erase flash completely and upload clean firmware
+./build.sh --erase-flash --flash
+```
+
+### Using PlatformIO CLI Directly
+```bash
+# Compile
+pio run
+
+# Upload firmware
+pio run -t upload
+
+# Open serial monitor (115200 baud)
+pio device monitor -b 115200
+```
+
+---
+
+## License
+
+This project is open-source software licensed under the MIT License. Winamp skin graphics are based on the classic Winamp 2.x skin by Nullsoft.
