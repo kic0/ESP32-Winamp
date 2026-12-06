@@ -444,7 +444,27 @@ bool is_vol_overlay_open = false;
 unsigned long vol_overlay_last_interaction = 0;
 String connected_bt_name = "";
 
-BluetoothA2DPSource a2dp;
+class AppA2DPSource : public BluetoothA2DPSource {
+public:
+    // Override set_volume so AVRCP responses/notifications NEVER echo SET_ABSOLUTE_VOLUME back to peer
+    void set_volume(uint8_t volume) override {
+        volume_value = std::min((int)volume, 0x7F);
+        is_volume_used = true;
+        volume_control()->set_volume(volume_value);
+        volume_control()->set_enabled(true);
+    }
+
+protected:
+    // Override AVRCP notification handler per AVRCP 1.6 spec: accept peer volume without echoing SET_ABSOLUTE_VOLUME
+    void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *event_parameter) override {
+        if (event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
+            uint8_t new_volume = std::min((int)event_parameter->volume, 0x7F);
+            set_volume(new_volume);
+            bt_av_volume_changed(); // Re-register for next peer volume change
+        }
+    }
+};
+AppA2DPSource a2dp;
 class AppLinearVolumeControl : public A2DPLinearVolumeControl {
 public:
     AppLinearVolumeControl() {
@@ -477,8 +497,8 @@ AppLinearVolumeControl linear_volume;
 
 inline void send_bt_absolute_volume(int vol) {
     if (!is_bt_connected) return;
-    static uint8_t avrc_tl = 0;
-    avrc_tl = (avrc_tl + 1) & 0x0F; // 4-bit AVRCP transaction label (0..15)
+    static uint8_t avrc_tl = 5;
+    avrc_tl = (avrc_tl >= 15) ? 5 : (avrc_tl + 1); // Labels 5..15 (avoid ESP32-A2DP reserved 0..4)
     esp_avrc_ct_send_set_absolute_volume_cmd(avrc_tl, (uint8_t)constrain(vol, 0, 127));
 }
 
