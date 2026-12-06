@@ -208,11 +208,31 @@ All external dependencies are declared in [`platformio.ini`](platformio.ini) and
 
 ## Building and Flashing
 
+### Option 1: Flash Pre-Built `firmware.bin` in Your Browser (Easiest — No Tools Required)
+
+You can flash the provided all-in-one **`firmware.bin`** (which merges the bootloader, custom 3.875 MB partition table, `boot_app0`, and Winamp app into a single image) directly from Chrome, Edge, or Brave using an online WebSerial ESP32 flasher such as **[Spacehuhn ESPTool](https://esptool.spacehuhn.com/)**:
+
+1. Connect your **ESP32-2432S028 / E32R28T** board to your computer with a **data-capable USB cable** (disconnect any external P1 power first).
+2. Open **[https://esptool.spacehuhn.com/](https://esptool.spacehuhn.com/)** in a WebSerial-compatible browser (**Chrome**, **Edge**, or **Brave**).
+3. Click **Connect** (top right) and choose your board's serial port (e.g., `USB Serial` / `CH340` / `CP210x` / `ttyUSB0` / `COMx`).
+   - *Tip:* If it fails to connect, hold the **`BOOT`** button while briefly pressing **`RESET`** (or while plugging in USB), then release **`BOOT`**.
+4. *(Recommended on a brand-new board or clean install)* Click **Erase** to wipe any leftover factory firmware/partitions.
+5. Set the flash offset address to **`0x0`** (or **`0x0000`**), click **Choose File**, and select the provided **`firmware.bin`**.
+6. Click **Program** and wait ~25–30 seconds until flashing reaches `100%`.
+7. Press the onboard **`RESET`** button (or unplug/replug USB) — the Winamp splash screen and Bluetooth Discovery screen will boot immediately!
+
+> [!NOTE]
+> The pre-built `firmware.bin` produced by `./build.sh` is a **merged image** intended for offset **`0x0`**. If you compile manually with `pio run` and flash the raw `.pio/build/esp32-2432s028/firmware.bin` instead, that unmerged app binary belongs at **`0x10000`** (alongside `bootloader.bin` at `0x1000`, `partitions.bin` at `0x8000`, and `boot_app0.bin` at `0xe000`).
+
+---
+
+### Option 2: Build from Source with PlatformIO
+
 This project is built with [PlatformIO](https://github.com/platformio/platformio-core) using the minimal set of libraries listed above (zero `Preferences`/NVS, zero `SPIFFS`/`LittleFS`).
 
-### Using the Build Script
+#### Using the Build Script
 ```bash
-# Clean and compile firmware
+# Clean, compile, and generate merged all-in-one firmware.bin (offset 0x0)
 ./build.sh
 
 # Clean, compile, and flash over USB
@@ -222,7 +242,7 @@ This project is built with [PlatformIO](https://github.com/platformio/platformio
 ./build.sh --erase-flash --flash
 ```
 
-### Using PlatformIO CLI Directly
+#### Using PlatformIO CLI Directly
 ```bash
 # Compile
 pio run
