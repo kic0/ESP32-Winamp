@@ -62,25 +62,6 @@ Combining the classic 1990s desktop audio aesthetic with modern portable embedde
 
 ---
 
-## Screenshots & User Interface
-
-| Boot Splash Screen | Main Player Screen |
-| :---: | :---: |
-| <img src="docs/images/00_splash_screen_2x.png" width="380" alt="Boot Splash Screen" /> | <img src="docs/images/01_player_screen_2x.png" width="380" alt="Main Player Screen" /> |
-| *5-second startup splash loaded from `/data/splash.bmp` while preloading `/mp3` into RAM* | *Winamp 2.x interface with 16-band visualizer, LED timer, `[★ FAV]`, 6 transport buttons, and 5-row playlist* |
-
-| Artist Selection | Album Selection |
-| :---: | :---: |
-| <img src="docs/images/02_artist_selection_2x.png" width="380" alt="Artist Selection" /> | <img src="docs/images/03_album_selection_2x.png" width="380" alt="Album Selection" /> |
-| *8-row artist browser with pinned Favourites, auto-marquee, and unified footer* | *Instant zero-SD album browsing from the preloaded RAM index* |
-
-| Bluetooth Discovery | |
-| :---: | :---: |
-| <img src="docs/images/04_bluetooth_discovery_2x.png" width="380" alt="Bluetooth Discovery" /> | |
-| *A2DP device scanner with saved-speaker `★` markers, auto-connect, and delete confirmation* | |
-
----
-
 ## Hardware Architecture & Pinout
 
 To guarantee simultaneous 44.1 kHz stereo Bluetooth streaming, smooth 320×240 rendering, and responsive touch input without bus contention, each peripheral runs on an isolated bus:
