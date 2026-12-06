@@ -432,10 +432,14 @@ volatile int diag_sample_rate = 0;
 volatile int diag_bits_per_sample = 0;
 volatile int diag_channels = 0;
 volatile int diag_bitrate = 128000;
-int current_volume = 100; // Default volume (range: 0-127)
+int current_volume = 39; // Default boot volume: 30% (39/127)
 volatile int pending_remote_volume = -1;
 volatile int pending_volume_step = 0;
 volatile int pending_remote_transport = -1;
+volatile bool peer_supports_abs_volume = false;
+unsigned long pending_avrc_vol_sync_ms = 0;
+unsigned long bt_avrc_sync_until_ms = 0;
+unsigned long last_local_vol_change_ms = 0;
 bool is_vol_overlay_open = false;
 unsigned long vol_overlay_last_interaction = 0;
 String connected_bt_name = "";
@@ -445,24 +449,46 @@ class AppLinearVolumeControl : public A2DPLinearVolumeControl {
 public:
     AppLinearVolumeControl() {
         volumeFactorMax = 128;
-        volumeFactor = 100;
+        volumeFactor = 39;
         is_volume_used = true;
     }
     void set_volume(uint8_t volume) override {
-        volumeFactor = std::min((int)volume, 127);
+        // Called by ESP32-A2DP on AVRCP absolute volume response / peer volume change.
+        // Confirm peer handles hardware gain itself so we avoid double-attenuation!
+        int clamped = std::min((int)volume, 127);
+        peer_supports_abs_volume = true;
+        volumeFactor = (clamped == 0) ? 0 : 128;
         is_volume_used = true;
-        pending_remote_volume = volumeFactor;
+        pending_remote_volume = clamped;
     }
     void set_volume_factor(uint8_t volume) {
-        volumeFactor = std::min((int)volume, 127);
+        int clamped = std::min((int)volume, 127);
+        if (peer_supports_abs_volume) {
+            // Peer BT hardware amp scales loudness: keep PCM at unity (128/128) or digital mute (0)
+            volumeFactor = (clamped == 0) ? 0 : 128;
+        } else {
+            // Non-AVRCP peer: software PCM scaling with exact unity gain (128/128) at 100% (127)
+            volumeFactor = (clamped >= 127) ? 128 : clamped;
+        }
         is_volume_used = true;
     }
 };
 AppLinearVolumeControl linear_volume;
 
-inline void apply_volume(int vol) {
+inline void send_bt_absolute_volume(int vol) {
+    if (!is_bt_connected) return;
+    static uint8_t avrc_tl = 0;
+    avrc_tl = (avrc_tl + 1) & 0x0F; // 4-bit AVRCP transaction label (0..15)
+    esp_avrc_ct_send_set_absolute_volume_cmd(avrc_tl, (uint8_t)constrain(vol, 0, 127));
+}
+
+inline void apply_volume(int vol, bool notify_bt = true) {
     current_volume = constrain(vol, 0, 127);
     linear_volume.set_volume_factor(current_volume);
+    if (notify_bt && is_bt_connected) {
+        last_local_vol_change_ms = millis();
+        send_bt_absolute_volume(current_volume);
+    }
 }
 class PersistentMP3Decoder : public libhelix::MP3DecoderHelix {
 public:
@@ -3411,6 +3437,10 @@ void handle_bt_disconnect() {
     is_connecting = false;
     pending_connect = false;
     bt_connected_timestamp = 0;
+    peer_supports_abs_volume = false;
+    pending_avrc_vol_sync_ms = 0;
+    bt_avrc_sync_until_ms = 0;
+    apply_volume(current_volume, false);
     current_audio_stream_state = ESP_A2D_AUDIO_STATE_STOPPED;
 
     // 4. Set state to BT_DISCOVERY and reset discovery list
@@ -3481,8 +3511,12 @@ void loop() {
         int rvol = pending_remote_volume;
         pending_remote_volume = -1;
         if (a2dp.is_connected() && (!is_vol_overlay_open || !debounced_touch)) {
-            if (rvol != current_volume) {
-                apply_volume(rvol);
+            if ((bt_avrc_sync_until_ms > 0 && millis() < bt_avrc_sync_until_ms) ||
+                (millis() - last_local_vol_change_ms < 350)) {
+                // Ignore initial post-connect speaker volume or stale AVRCP echo from our own drag
+                linear_volume.set_volume_factor(current_volume);
+            } else if (rvol != current_volume) {
+                apply_volume(rvol, false); // Already set on peer; do not echo back over AVRCP
                 if (!is_pocket_mode) {
                     last_activity_time = millis();
                     if (!is_display_on || is_display_dimmed) {
@@ -3499,8 +3533,19 @@ void loop() {
                 Serial.printf("[Volume] Peer BT device set absolute volume: %d%% (%d/127)%s\n",
                               (current_volume * 100) / 127, current_volume,
                               is_pocket_mode ? " [PocketMode]" : "");
+            } else {
+                // Volume matched, still refresh factor in case peer_supports_abs_volume just turned true
+                linear_volume.set_volume_factor(current_volume);
             }
         }
+    }
+
+    // Delayed AVRCP absolute volume sync (handles devices whose AVRCP channel finishes after A2DP)
+    if (pending_avrc_vol_sync_ms > 0 && is_bt_connected && millis() >= pending_avrc_vol_sync_ms) {
+        pending_avrc_vol_sync_ms = 0;
+        send_bt_absolute_volume(current_volume);
+        Serial.printf("[Volume] Synced AVRCP absolute volume to peer: %d%% (%d/127)\n",
+                      (current_volume * 100) / 127, current_volume);
     }
 
     if (pending_volume_step != 0) {
@@ -3709,18 +3754,22 @@ void loop() {
             if (is_bt_connected) {
                 if (bt_connected_timestamp == 0) {
                     bt_connected_timestamp = millis();
+                    peer_supports_abs_volume = false;
+                    bt_avrc_sync_until_ms = bt_connected_timestamp + 2000;
+                    pending_avrc_vol_sync_ms = bt_connected_timestamp + 1500;
                     Serial.println("[BT] Connected! Allowing A2DP services to stabilize (600ms)...");
                     esp_bt_gap_read_remote_name(target_bt_address);
                     if (connected_bt_name.length() > 0 && connected_bt_name.indexOf(':') == -1) {
                         add_or_update_saved_device(target_bt_address, connected_bt_name);
                     }
-                    apply_volume(current_volume);
+                    apply_volume(current_volume, false);
                 }
 
                 if (millis() - bt_connected_timestamp >= 600) {
                     bt_connected_timestamp = 0;
                     is_connecting = false;
                     pending_connect = false;
+                    apply_volume(current_volume, true);
                     Serial.println("[BT] Services ready. Navigating directly to UI.");
                     currentState = (paused_song_index != -1) ? PLAYER : ARTIST_SELECTION;
                     ui_dirty = true;
