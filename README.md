@@ -33,7 +33,8 @@ Combining the classic 1990s desktop audio aesthetic with modern portable embedde
 
 ### Audio Engine, Library & Performance
 - **High-Fidelity Dual-Format Playback:** Fast integer Helix MP3 decoder ([`arduino-libhelix`](https://github.com/pschatzmann/arduino-libhelix), 64–320 kbps CBR/VBR, mono or stereo, automatic real-time integer resampling for non-44.1 kHz files such as 48 kHz / 32 kHz / 22.05 kHz, and instant ID3v2 cover-art skipping) plus native uncompressed 16-bit PCM WAV streaming over Bluetooth A2DP Source ([`ESP32-A2DP`](https://github.com/pschatzmann/ESP32-A2DP)) at 44.1 kHz 16-bit stereo.
-- **Bluetooth AVRCP Remote Controls:** Supports remote Play/Pause, Next/Previous track, and Volume Up/Down/Absolute Volume from connected Bluetooth headphones or speakers — even while the screen is asleep or in Pocket Mode.
+- **Bluetooth AVRCP Remote Controls & Absolute Volume Sync:** Boots at a comfortable **30%** volume and synchronizes hardware speaker/headphone volume directly via AVRCP Absolute Volume (eliminating double-attenuation so 100% is true full speaker output), with remote Play/Pause, Next/Previous track, and Volume Up/Down working even while the screen is asleep or in Pocket Mode.
+- **Dedicated Source-Only Bluetooth Stack:** Runs strictly as a non-discoverable A2DP Source (`ESP_BT_NON_CONNECTABLE`, `ESP_BT_NON_DISCOVERABLE`) with instant stack startup (no 10s boot delay) and clean per-track/pause A2DP `SUSPEND` → `START` handshakes so speaker audio buffers stay synchronized across long sessions.
 - **Stutter-Free Audio & Low Heap Footprint:**
   - Runs at full **240 MHz** dual-core CPU clock for reliable simultaneous MP3 decoding, A2DP SBC encoding, and SD SPI transfers.
   - Zero-copy **4,096-sample PCM ring buffer** fed in 128-byte MP3 slices (guaranteeing at most one decoded MP3 frame per write at any bitrate with zero dropped samples), persistent `PersistentMP3Decoder` allocation (zero per-track heap fragmentation), and non-blocking audio-friendly SD refill throttling during folder browsing.
@@ -119,8 +120,9 @@ To guarantee simultaneous 44.1 kHz stereo Bluetooth streaming, smooth 320×240 r
 | | `TOUCH_IRQ` | **GPIO 36** | Input | XPT2046 Touch Interrupt (`T_IRQ`) |
 | **Battery ADC** | `BATTERY_ADC_PIN` | **GPIO 34** | ADC1_CH6 | Onboard 1:2 `BAT_ADC` divider (BT-safe) |
 | **BOOT Button** | `BTN_BOOT` | **GPIO 0** | Input Pullup | Pocket Mode lock/unlock & splash skip |
-| **Power Saving** | `LED_RED/GREEN/BLUE` | **GPIO 22, 16, 17** | Output (`HIGH`) | Onboard RGB LED disabled at boot |
-| | `AUDIO_AMP_SHDN_PIN` | **GPIO 4** | Output (`HIGH`) | FM8002E speaker amp hardware shutdown (`< 1 µA`; also classic CYD Red LED) |
+| **RGB LED** | `LED_RED` / `LED_GREEN` | **GPIO 22, 16** | LEDC PWM Ch 1–2 | Active-LOW USB charging glow (Red → Orange → Yellow → Green; OFF on battery) |
+| | `LED_BLUE` | **GPIO 17** | Output (`HIGH`) | Active-LOW; held `HIGH` (OFF) at boot |
+| **Power Saving** | `AUDIO_AMP_SHDN_PIN` | **GPIO 4** | Output (`HIGH`) | FM8002E speaker amp hardware shutdown (`< 1 µA`; also classic CYD Red LED) |
 | | `AUDIO_AMP_PIN` | **GPIO 26** | Output (`LOW`) | DAC2 amp input grounded at boot |
 
 See [`SCHEMATICS.md`](SCHEMATICS.md) for detailed wiring diagrams, battery power-switch wiring, and electrical characteristics.

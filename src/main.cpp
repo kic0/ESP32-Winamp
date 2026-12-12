@@ -688,7 +688,6 @@ int16_t pcm_buffer[PCM_BUF_SIZE]; // Zero-copy ring buffer (~46ms stereo PCM at 
 int32_t pcm_read_pos = 0;
 int32_t pcm_write_pos = 0;
 int32_t pcm_buffer_len = 0;
-volatile bool wav_first_read_logged = false;
 
 // Lightweight fixed-point (16.16) linear resampler state for non-44.1kHz MP3s (e.g. 48kHz, 32kHz, 22.05kHz)
 uint32_t resamp_phase = 0;
@@ -845,12 +844,6 @@ int32_t get_wav_data_frames(Frame *frame, int32_t frame_count) {
                 result = bytes_read / bytes_per_frame;
             }
             current_file_position = audioFile.position();
-
-            if (!wav_first_read_logged) {
-                wav_first_read_logged = true;
-                Serial.printf("[WAV] First audio cb: req=%d got=%d frames (bytes=%d pos=%lu)\n",
-                              (int)frame_count, (int)result, bytes_read, (unsigned long)current_file_position);
-            }
 
             if (channels == 1 && result > 0) {
                 // If mono, expand in-place backwards
@@ -1540,7 +1533,7 @@ void restore_bg_region(int rx, int ry, int rw, int rh) {
 #define USB_HIGH_ENTER_MV        4195  // Above this (sustained), TP4054 is holding BAT+ on USB (100% full)
 #define USB_UNPLUG_DROP_MV       25    // Immediate downward step when USB is disconnected
 #define USB_UNPLUG_PEAK_MV       18    // Sustained drop below charging peak when < 4180mV
-#define USB_PLUG_JUMP_MV         40    // Sustained 3s upward jump when USB plugs into low-IR 2000mAh LiPo
+#define USB_PLUG_JUMP_MV         40    // Sustained 3s upward jump when USB plugs into low-IR 1S LiPo
 #define USB_PLUG_BIG_JUMP_MV     100   // Sustained 3s upward jump threshold during load-decrease cooldown
 #define USB_PLUG_CLIMB_MV        16    // Sustained 8s EMA climb above steady-load floor (fast boot-on-USB detect)
 #define USB_FULL_ENTER_MV        4170   // Reached 100% full charge on USB (immediate) -> static green
@@ -1692,7 +1685,7 @@ void update_battery_reading(bool force_immediate) {
             }
         }
     } else {
-        // Currently on battery power: detect USB plug-in cleanly for low-IR 2000mAh LiPos
+        // Currently on battery power: detect USB plug-in cleanly for low-IR 1S LiPos
         if (raw_mv >= USB_HIGH_ENTER_MV) {
             high_mv_streak++;
             if (high_mv_streak >= 3) {
@@ -3479,6 +3472,7 @@ void stop_playback() {
 void play_file(String filename, unsigned long seek_position) {
     xSemaphoreTake(audio_mutex, portMAX_DELAY);
     is_decoder_active = false;
+    a2dp.set_data_callback_in_frames(nullptr);
     if (audioFile) {
         audioFile.close();
     }
@@ -3486,6 +3480,14 @@ void play_file(String filename, unsigned long seek_position) {
     reset_pcm_buffer();
     decoder.end();
     xSemaphoreGive(audio_mutex);
+
+    // Cleanly suspend active A2DP stream while opening/prebuffering the next track so the
+    // speaker flushes & re-locks its jitter buffer (prevents drift & 0-frame starvation)
+    bool did_suspend = false;
+    if (is_bt_connected && current_audio_stream_state == ESP_A2D_AUDIO_STATE_STARTED) {
+        a2dp.suspend_media_stream();
+        did_suspend = true;
+    }
 
     audioFile = SD.open(filename);
 
@@ -3563,6 +3565,14 @@ void play_file(String filename, unsigned long seek_position) {
     is_decoder_active = true;
     xSemaphoreGive(audio_mutex);
 
+    if (did_suspend) {
+        // Wait briefly for Bluedroid's SUSPEND ACK so START never collides with it
+        unsigned long t0 = millis();
+        while (current_audio_stream_state == ESP_A2D_AUDIO_STATE_STARTED && millis() - t0 < 150) {
+            vTaskDelay(5 / portTICK_PERIOD_MS);
+        }
+    }
+
     if (is_bt_connected && current_audio_stream_state != ESP_A2D_AUDIO_STATE_STARTED) {
         last_a2dp_start_req_ms = millis();
         a2dp.ensure_media_started();
@@ -3581,10 +3591,17 @@ void play_file(String filename, unsigned long seek_position) {
 void play_wav(String filename, unsigned long seek_position) {
     xSemaphoreTake(audio_mutex, portMAX_DELAY);
     is_decoder_active = false;
+    a2dp.set_data_callback_in_frames(nullptr);
     if (audioFile) {
         audioFile.close();
     }
     xSemaphoreGive(audio_mutex);
+
+    bool did_suspend = false;
+    if (is_bt_connected && current_audio_stream_state == ESP_A2D_AUDIO_STATE_STARTED) {
+        a2dp.suspend_media_stream();
+        did_suspend = true;
+    }
 
     WavHeader header;
     if (!parse_wav_header(filename, header)) {
@@ -3602,7 +3619,6 @@ void play_wav(String filename, unsigned long seek_position) {
 
     current_file_size = audioFile.size();
     song_finished = false;
-    wav_first_read_logged = false;
 
     audioFile.seek(header.data_offset);
     if (seek_position > 0) {
@@ -3621,6 +3637,13 @@ void play_wav(String filename, unsigned long seek_position) {
                   filename.c_str(), header.audio_format, (unsigned)header.sample_rate,
                   header.bit_depth, header.num_channels, (unsigned long)header.data_offset,
                   (unsigned long)current_file_size);
+
+    if (did_suspend) {
+        unsigned long t0 = millis();
+        while (current_audio_stream_state == ESP_A2D_AUDIO_STATE_STARTED && millis() - t0 < 150) {
+            vTaskDelay(5 / portTICK_PERIOD_MS);
+        }
+    }
 
     if (is_bt_connected && current_audio_stream_state != ESP_A2D_AUDIO_STATE_STARTED) {
         last_a2dp_start_req_ms = millis();
@@ -4041,9 +4064,8 @@ void loop() {
                     bt_connected_timestamp = 0;
                     is_connecting = false;
                     pending_connect = false;
-                    esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
                     apply_volume(current_volume, true);
-                    Serial.println("[BT] Services ready (discoverability disabled while connected). Navigating directly to UI.");
+                    Serial.println("[BT] Services ready. Navigating directly to UI.");
                     currentState = (paused_song_index != -1) ? PLAYER : ARTIST_SELECTION;
                     ui_dirty = true;
                 }
@@ -4833,7 +4855,6 @@ void bt_connection_state_cb(esp_a2d_connection_state_t state, void* ptr) {
             esp_bt_gap_cancel_discovery();
             is_scanning = false;
         }
-        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
 
         esp_bd_addr_t *last_peer = a2dp.get_last_peer_address();
         if (last_peer != nullptr) {
