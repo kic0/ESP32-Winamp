@@ -383,18 +383,126 @@ struct ArtistAlbumIndex {
 ArtistAlbumIndex library_index;
 
 // =========================================================================
+// SD Card Root Directories & Favourites File-Offset Index
+// =========================================================================
+const char* DATA_ROOT_DIR = "/data";
+const char* MUSIC_ROOT_DIR = "/mp3";
+const char* FAVOURITES_FILE = "/data/favourites.txt";
+const char* FAVOURITES_ARTIST_LABEL = "Favourites";
+
+bool current_song_is_favourite = false;
+std::vector<uint32_t> cached_fav_hashes;  // 4-byte FNV-1a case-insensitive path hashes
+std::vector<uint32_t> cached_fav_offsets; // 4-byte line start offsets in /data/favourites.txt
+
+constexpr int FAV_WINDOW_SIZE = 5;
+struct FavRowCache {
+    Song window[FAV_WINDOW_SIZE];
+    int window_start = -1;
+    int window_count = 0;
+
+    Song active_slot;
+    int active_idx = -1;
+
+    Song viewed_slot;
+    int viewed_idx = -1;
+
+    Song empty_slot = {"", MP3};
+
+    void invalidate() {
+        window_start = -1;
+        window_count = 0;
+        active_idx = -1;
+        viewed_idx = -1;
+    }
+};
+FavRowCache fav_cache;
+
+const Song& get_favourite_song(int idx, bool is_active_role);
+void fav_cache_preload_window(int start_idx);
+
+// Hybrid playlist container:
+// - Normal albums (5-20 tracks): keeps tracks directly in RAM (ram_songs).
+// - Favourites (scales to 1,000+ tracks): stores ZERO path strings permanently; reads on demand
+//   through cached_fav_offsets[] + FavRowCache (5 visible rows + pinned active track = 0 SD reads
+//   during steady playback and UI redraws).
+class PlaylistStore {
+private:
+    std::vector<Song> ram_songs;
+    bool fav_backed = false;
+    bool is_active_role = false;
+
+public:
+    explicit PlaylistStore(bool active_role = false) : is_active_role(active_role) {}
+
+    PlaylistStore& operator=(const PlaylistStore& other) {
+        if (this != &other) {
+            fav_backed = other.fav_backed;
+            if (fav_backed) {
+                ram_songs.clear();
+                ram_songs.shrink_to_fit();
+            } else {
+                ram_songs = other.ram_songs;
+            }
+        }
+        return *this;
+    }
+
+    bool is_fav_backed() const { return fav_backed; }
+
+    void use_favourites() {
+        fav_backed = true;
+        ram_songs.clear();
+        ram_songs.shrink_to_fit();
+    }
+
+    size_t size() const {
+        return fav_backed ? cached_fav_offsets.size() : ram_songs.size();
+    }
+
+    bool empty() const {
+        return size() == 0;
+    }
+
+    void clear() {
+        fav_backed = false;
+        ram_songs.clear();
+    }
+
+    void shrink_to_fit() {
+        ram_songs.shrink_to_fit();
+    }
+
+    void reserve(size_t n) {
+        if (!fav_backed) ram_songs.reserve(n);
+    }
+
+    void push_back(const Song& s) {
+        fav_backed = false;
+        ram_songs.push_back(s);
+    }
+
+    std::vector<Song>::iterator begin() { return ram_songs.begin(); }
+    std::vector<Song>::iterator end()   { return ram_songs.end(); }
+
+    const Song& operator[](size_t idx) const {
+        if (fav_backed) {
+            return get_favourite_song((int)idx, is_active_role);
+        }
+        return ram_songs[idx];
+    }
+};
+
+// =========================================================================
 // Active Playback State (Currently streaming audio source)
 // =========================================================================
-std::vector<Song> active_playlist_files;
+PlaylistStore active_playlist_files(true);
 String active_playlist_path = "";
-String active_artist_name = "";
-String active_album_name = "";
 int active_song_index = 0;
 
 // =========================================================================
 // Viewed Playlist State (Player screen list view)
 // =========================================================================
-std::vector<Song> current_playlist_files;
+PlaylistStore current_playlist_files(false);
 String viewed_playlist_path = "";
 String viewed_artist_name = "";
 String viewed_album_name = "";
@@ -423,18 +531,6 @@ int shuffle_pos = 0;
 void init_shuffle_order(int current_idx = -1);
 void sync_shuffle_position(int track_idx);
 void draw_player_shuffle_button();
-
-// =========================================================================
-// SD Card Root Directories & Favourites Globals
-// =========================================================================
-const char* DATA_ROOT_DIR = "/data";
-const char* MUSIC_ROOT_DIR = "/mp3";
-const char* FAVOURITES_FILE = "/data/favourites.txt";
-const char* FAVOURITES_ARTIST_LABEL = "Favourites";
-
-bool current_song_is_favourite = false;
-bool favourites_list_dirty = true;
-std::vector<uint32_t> cached_fav_hashes; // 4-byte FNV-1a case-insensitive path hashes (~160 bytes for 40 songs!)
 
 // =========================================================================
 // Scrolling Text Marquee
@@ -1481,6 +1577,9 @@ void draw_player_playlist_rows() {
         tft.drawString("Play any song and tap [FAV] to add!", 20, 155);
         return;
     }
+    if (current_playlist_files.is_fav_backed()) {
+        fav_cache_preload_window(player_scroll_offset);
+    }
     for (int i = 0; i < 5; i++) {
         int idx = player_scroll_offset + i;
         int y_pos = 109 + i * 22;
@@ -1546,6 +1645,11 @@ void restore_bg_region(int rx, int ry, int rw, int rh) {
 #define USB_FULL_PLATEAU_MS      300000 // 5 minutes flat at >= 4130mV -> 100% full charge on USB
 #define USB_FULL_STANDBY_MIN_MV  4090   // TP4054 standby relaxation floor while still on USB (stays FULL above this)
 #define USB_LOAD_COOLDOWN_MS     15000  // Ignore small (<100mV) voltage rebound for 15s after load decreases
+#define USB_CHARGE_OFFSET_MV     75     // TP4054 charging overpotential vs under-load discharge curve (~75mV)
+#define USB_CHG_MODE_COOLDOWN_MS 2500   // Short 2.5s settle on Charging Mode entry (constant 80MHz load, BT/SD off)
+#define USB_CHG_MODE_JUMP_MV     22     // Fast USB plug-in jump threshold in quiet Charging Mode (2 x 500ms = 1.0s)
+#define USB_CHG_MODE_STEP_MV     25     // Single-sample step that breaks Charging Mode entry cooldown immediately
+#define USB_CHG_MODE_CLIMB_MV    4      // Steady raw_mv climb threshold in quiet Charging Mode (6 x 500ms = 3.0s)
 
 int current_battery_pct = 100;
 uint16_t current_battery_mv = 0;
@@ -1630,6 +1734,7 @@ void update_battery_reading(bool force_immediate) {
     unsigned long now = millis();
     uint16_t raw_mv = read_raw_battery_millivolts();
     bool prev_charging = is_usb_charging;
+    bool prev_usb_full = is_usb_full;
 
     // Detect load-decrease transitions (display sleep/dim or playback pause).
     // Turning the screen OFF causes a 15-40mV LiPo rebound over ~5-15s that must NOT trigger USB.
@@ -1638,22 +1743,32 @@ void update_battery_reading(bool force_immediate) {
     bool disp_dimmed     = (!last_disp_dim && is_display_dimmed);
     bool disp_woke_on    = (!last_disp_on && is_display_on);
     bool playback_paused = (last_playing_state && !is_playing);
-    bool load_decreased  = disp_turned_off || disp_dimmed || playback_paused || charging_mode_cooldown_req;
+    bool chg_mode_req    = charging_mode_cooldown_req;
+    bool load_decreased  = disp_turned_off || disp_dimmed || playback_paused || chg_mode_req;
     charging_mode_cooldown_req = false;
     last_disp_on = is_display_on;
     last_disp_dim = is_display_dimmed;
     last_playing_state = is_playing;
 
     if (load_decreased) {
-        load_cooldown_until_ms = now + USB_LOAD_COOLDOWN_MS;
+        unsigned long cooldown_ms = is_charging_mode ? USB_CHG_MODE_COOLDOWN_MS : USB_LOAD_COOLDOWN_MS;
+        load_cooldown_until_ms = now + cooldown_ms;
         jump_mv_streak = 0;
         climb_mv_streak = 0;
-        if (!is_usb_charging && baseline_bat_mv == 0) {
+        if (!is_usb_charging && (baseline_bat_mv == 0 || (is_charging_mode && chg_mode_req))) {
             baseline_bat_mv = raw_mv;
+            min_bat_mv = raw_mv;
         }
     }
 
     bool in_cooldown = (now < load_cooldown_until_ms);
+    // In quiet Charging Mode, a sharp single-sample upward step (>=25mV) can only come from USB plug-in;
+    // break the short entry cooldown immediately so we never swallow a plug-in jump into baseline_bat_mv.
+    if (in_cooldown && is_charging_mode && !is_usb_charging && !chg_mode_req &&
+        prev_raw_mv > 0 && ((int)raw_mv - (int)prev_raw_mv) >= USB_CHG_MODE_STEP_MV) {
+        load_cooldown_until_ms = 0;
+        in_cooldown = false;
+    }
 
     // 1. Detect USB / TP4054 charging vs battery-only discharge
     if (force_immediate) {
@@ -1692,7 +1807,13 @@ void update_battery_reading(bool force_immediate) {
         }
     } else {
         // Currently on battery power: detect USB plug-in cleanly for low-IR 1S LiPos
-        if (raw_mv >= USB_HIGH_ENTER_MV) {
+        const uint16_t high_enter_mv = is_charging_mode ? USB_FULL_ENTER_MV : USB_HIGH_ENTER_MV;
+        const int jump_thresh_mv     = is_charging_mode ? USB_CHG_MODE_JUMP_MV : USB_PLUG_JUMP_MV;
+        const uint8_t jump_req       = is_charging_mode ? 2 : 3;
+        const int climb_thresh_mv    = is_charging_mode ? USB_CHG_MODE_CLIMB_MV : USB_PLUG_CLIMB_MV;
+        const uint8_t climb_req      = is_charging_mode ? 6 : 8;
+
+        if (raw_mv >= high_enter_mv) {
             high_mv_streak++;
             if (high_mv_streak >= 3) {
                 is_usb_charging = true;
@@ -1701,17 +1822,17 @@ void update_battery_reading(bool force_immediate) {
             high_mv_streak = 0;
             if (baseline_bat_mv > 0) {
                 int delta_mv = (int)raw_mv - (int)baseline_bat_mv;
-                int required_jump = in_cooldown ? USB_PLUG_BIG_JUMP_MV : USB_PLUG_JUMP_MV;
+                int required_jump = in_cooldown ? USB_PLUG_BIG_JUMP_MV : jump_thresh_mv;
 
                 if (delta_mv >= required_jump) {
                     jump_mv_streak++;
-                    if (jump_mv_streak >= 3) {
+                    if (jump_mv_streak >= jump_req) {
                         is_usb_charging = true;
                     }
                 } else {
                     jump_mv_streak = 0;
                     if (in_cooldown) {
-                        // Track small (<100mV) LiPo rebound immediately during load-decrease cooldown
+                        // Track small LiPo rebound immediately during load-decrease cooldown
                         baseline_bat_mv = raw_mv;
                     } else if (raw_mv < baseline_bat_mv) {
                         // Follow downward discharge smoothly, but do NOT chase slow upward charging!
@@ -1725,9 +1846,10 @@ void update_battery_reading(bool force_immediate) {
 
             // Steady-load upward climb check (catches ultra-low-IR cells & boot-already-on-USB charging)
             if (!is_usb_charging && !in_cooldown && ema_mv > 0 && min_bat_mv > 0) {
-                if (((int)ema_mv - (int)min_bat_mv) >= USB_PLUG_CLIMB_MV) {
+                int climb_ref_mv = is_charging_mode ? (int)raw_mv : (int)ema_mv;
+                if ((climb_ref_mv - (int)min_bat_mv) >= climb_thresh_mv) {
                     climb_mv_streak++;
-                    if (climb_mv_streak >= 8) {
+                    if (climb_mv_streak >= climb_req) {
                         is_usb_charging = true;
                     }
                 } else {
@@ -1789,25 +1911,49 @@ void update_battery_reading(bool force_immediate) {
         peak_mv_while_charging = 0;
         full_plateau_start_ms = 0;
         full_plateau_ref_mv = 0;
+        uint16_t floor_sample_mv = is_charging_mode ? raw_mv : current_battery_mv;
         if (mode_changed || force_immediate || baseline_bat_mv == 0) {
             baseline_bat_mv = current_battery_mv;
-            min_bat_mv = current_battery_mv;
+            min_bat_mv = floor_sample_mv;
         } else if (in_cooldown && jump_mv_streak == 0) {
             // Re-anchor floor to the post-rebound resting voltage during load-decrease cooldown
-            min_bat_mv = current_battery_mv;
-        } else if (min_bat_mv == 0 || current_battery_mv < min_bat_mv) {
+            min_bat_mv = floor_sample_mv;
+        } else if (min_bat_mv == 0 || floor_sample_mv < min_bat_mv) {
             // Under steady load, voltage floor only moves downward (never chases USB charging upward)
-            min_bat_mv = current_battery_mv;
+            min_bat_mv = floor_sample_mv;
         }
         if (mode_changed) {
             Serial.printf("[Battery] Switched to battery power (%dmV)\n", current_battery_mv);
         }
     }
 
-    int new_pct = mv_to_battery_percentage(current_battery_mv);
-    if (force_immediate || mode_changed || last_displayed_battery_mv == 0) {
+    int new_pct;
+    if (is_usb_charging) {
+        if (is_usb_full) {
+            new_pct = 100;
+        } else {
+            // Subtract TP4054 charging voltage elevation so displayed % tracks actual cell SOC
+            // smoothly up to 99%, snapping to 100% only once full-charge termination/plateau completes.
+            uint16_t compensated_mv = (current_battery_mv > USB_CHARGE_OFFSET_MV)
+                                          ? (current_battery_mv - USB_CHARGE_OFFSET_MV)
+                                          : 0;
+            new_pct = mv_to_battery_percentage(compensated_mv);
+            if (new_pct > 99) new_pct = 99;
+        }
+    } else {
+        new_pct = mv_to_battery_percentage(current_battery_mv);
+    }
+
+    bool full_changed = (is_usb_full != prev_usb_full);
+    if (force_immediate || mode_changed || full_changed || last_displayed_battery_mv == 0) {
         current_battery_pct = new_pct;
         last_displayed_battery_mv = current_battery_mv;
+    } else if (is_usb_charging && !is_usb_full) {
+        // While charging, allow smooth 1% upward progress while ignoring 1% downward ADC jitter
+        if (new_pct > current_battery_pct || (current_battery_pct - new_pct) >= 2) {
+            current_battery_pct = new_pct;
+            last_displayed_battery_mv = current_battery_mv;
+        }
     } else {
         // Apply 15mV / >=2% hysteresis so boundary noise never flickers the footer percentage
         int mv_diff = abs((int)current_battery_mv - (int)last_displayed_battery_mv);
@@ -1951,7 +2097,7 @@ void draw_charging_mode_ui(bool full_redraw, bool anim_only) {
         // Subtle bottom hint
         tft.setTextSize(1);
         tft.setTextColor(0x528A, TFT_BLACK);
-        const char* hint = "Hold BOOT 3s to exit";
+        const char* hint = "Tap BOOT: Screen | Hold 3s: Exit";
         int hw = tft.textWidth(hint);
         tft.drawString(hint, (SCREEN_WIDTH - hw) / 2, 222);
     }
@@ -2391,9 +2537,128 @@ static String normalize_music_path(String line) {
     return line;
 }
 
+static inline Song make_song_from_path(const String& line) {
+    String lower = line;
+    lower.toLowerCase();
+    return {line, lower.endsWith(".wav") ? WAV : MP3};
+}
+
+void fav_cache_preload_window(int start_idx) {
+    int total = (int)cached_fav_offsets.size();
+    if (total <= 0) {
+        fav_cache.window_start = -1;
+        fav_cache.window_count = 0;
+        return;
+    }
+    if (start_idx < 0) start_idx = 0;
+    if (start_idx >= total) start_idx = total - 1;
+
+    int expected = std::min(FAV_WINDOW_SIZE, total - start_idx);
+    if (fav_cache.window_start == start_idx && fav_cache.window_count == expected) {
+        return; // Already cached in RAM -> zero SD reads
+    }
+
+    sd_browsing_active = true;
+    if (audio_mutex != NULL) {
+        if (xSemaphoreTake(audio_mutex, 50 / portTICK_PERIOD_MS) != pdTRUE) {
+            sd_browsing_active = false;
+            return;
+        }
+    }
+    File f = SD.open(FAVOURITES_FILE, FILE_READ);
+    int loaded = 0;
+    if (f) {
+        for (int i = 0; i < expected; i++) {
+            uint32_t off = cached_fav_offsets[start_idx + i];
+            if (f.seek(off)) {
+                String line = normalize_music_path(f.readStringUntil('\n'));
+                fav_cache.window[i] = make_song_from_path(line);
+                loaded++;
+            } else {
+                fav_cache.window[i] = fav_cache.empty_slot;
+                loaded++;
+            }
+        }
+        f.close();
+    }
+    if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
+    sd_browsing_active = false;
+
+    if (loaded > 0) {
+        fav_cache.window_start = start_idx;
+        fav_cache.window_count = loaded;
+    }
+}
+
+const Song& get_favourite_song(int idx, bool is_active_role) {
+    int total = (int)cached_fav_offsets.size();
+    if (idx < 0 || idx >= total) return fav_cache.empty_slot;
+
+    // 1. Check dedicated pinned slot for this role first (zero SD reads)
+    if (is_active_role && fav_cache.active_idx == idx) {
+        return fav_cache.active_slot;
+    }
+    if (!is_active_role && fav_cache.viewed_idx == idx) {
+        return fav_cache.viewed_slot;
+    }
+
+    // 2. Check the 5-row UI window cache (zero SD reads)
+    if (fav_cache.window_start >= 0 &&
+        idx >= fav_cache.window_start &&
+        idx < fav_cache.window_start + fav_cache.window_count) {
+        const Song& hit = fav_cache.window[idx - fav_cache.window_start];
+        if (is_active_role) {
+            fav_cache.active_slot = hit;
+            fav_cache.active_idx = idx;
+            return fav_cache.active_slot;
+        }
+        return hit;
+    }
+
+    // 3. Cross-check the other role's pinned slot (zero SD reads)
+    if (is_active_role && fav_cache.viewed_idx == idx) {
+        fav_cache.active_slot = fav_cache.viewed_slot;
+        fav_cache.active_idx = idx;
+        return fav_cache.active_slot;
+    }
+    if (!is_active_role && fav_cache.active_idx == idx) {
+        return fav_cache.active_slot;
+    }
+
+    // 4. Cache miss: read single line (~60 bytes) from /data/favourites.txt at exact byte offset
+    Song loaded = fav_cache.empty_slot;
+    sd_browsing_active = true;
+    if (audio_mutex != NULL) xSemaphoreTake(audio_mutex, 50 / portTICK_PERIOD_MS);
+    File f = SD.open(FAVOURITES_FILE, FILE_READ);
+    if (f) {
+        if (f.seek(cached_fav_offsets[idx])) {
+            String line = normalize_music_path(f.readStringUntil('\n'));
+            if (line.length() > 0) {
+                loaded = make_song_from_path(line);
+            }
+        }
+        f.close();
+    }
+    if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
+    sd_browsing_active = false;
+
+    if (is_active_role) {
+        fav_cache.active_slot = loaded;
+        fav_cache.active_idx = idx;
+        return fav_cache.active_slot;
+    } else {
+        fav_cache.viewed_slot = loaded;
+        fav_cache.viewed_idx = idx;
+        return fav_cache.viewed_slot;
+    }
+}
+
 void load_favourites_cache(bool force_reload) {
     if (!cached_fav_hashes.empty() && !force_reload) return;
     cached_fav_hashes.clear();
+    cached_fav_offsets.clear();
+    fav_cache.invalidate();
+
     bool exists = false;
     if (audio_mutex != NULL) xSemaphoreTake(audio_mutex, 50 / portTICK_PERIOD_MS);
     exists = SD.exists(FAVOURITES_FILE);
@@ -2406,9 +2671,11 @@ void load_favourites_cache(bool force_reload) {
     File f = SD.open(FAVOURITES_FILE, FILE_READ);
     if (f) {
         while (f.available()) {
+            uint32_t line_off = (uint32_t)f.position();
             String line = normalize_music_path(f.readStringUntil('\n'));
             if (line.length() > 0) {
                 cached_fav_hashes.push_back(hash_path_ci(line));
+                cached_fav_offsets.push_back(line_off);
             }
             if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
             vTaskDelay(1 / portTICK_PERIOD_MS);
@@ -2420,8 +2687,10 @@ void load_favourites_cache(bool force_reload) {
         xSemaphoreGive(audio_mutex);
     }
     cached_fav_hashes.shrink_to_fit();
-    Serial.printf("[Favourites] Loaded %d song hashes into cache (%u bytes)\n",
-                  cached_fav_hashes.size(), (unsigned)(cached_fav_hashes.size() * sizeof(uint32_t)));
+    cached_fav_offsets.shrink_to_fit();
+    Serial.printf("[Favourites] Indexed %d tracks (%u bytes RAM: hashes + offsets)\n",
+                  cached_fav_hashes.size(),
+                  (unsigned)((cached_fav_hashes.size() + cached_fav_offsets.size()) * sizeof(uint32_t)));
 }
 
 bool is_song_in_favourites(const String& song_path) {
@@ -2436,112 +2705,138 @@ bool is_song_in_favourites(const String& song_path) {
 bool toggle_song_favourite(const String& song_path) {
     if (song_path.length() == 0) return false;
 
-    std::vector<String> entries;
-    bool already_exists = false;
+    bool currently_fav = is_song_in_favourites(song_path);
 
     if (audio_mutex != NULL) xSemaphoreTake(audio_mutex, 100 / portTICK_PERIOD_MS);
     if (!SD.exists(DATA_ROOT_DIR)) {
         SD.mkdir(DATA_ROOT_DIR);
     }
-    if (SD.exists(FAVOURITES_FILE)) {
-        File rf = SD.open(FAVOURITES_FILE, FILE_READ);
-        if (rf) {
-            while (rf.available()) {
-                String line = normalize_music_path(rf.readStringUntil('\n'));
-                if (line.length() > 0) {
-                    if (line.equalsIgnoreCase(song_path)) {
-                        already_exists = true;
-                    } else {
-                        entries.push_back(line);
+
+    if (!currently_fav) {
+        // Fast O(1) RAM append directly to /data/favourites.txt
+        bool need_leading_nl = false;
+        uint32_t prev_size = 0;
+        if (SD.exists(FAVOURITES_FILE)) {
+            File rf = SD.open(FAVOURITES_FILE, FILE_READ);
+            if (rf) {
+                prev_size = (uint32_t)rf.size();
+                if (prev_size > 0 && rf.seek(prev_size - 1)) {
+                    int last_ch = rf.read();
+                    if (last_ch != '\n') need_leading_nl = true;
+                }
+                rf.close();
+            }
+        }
+        File wf = SD.open(FAVOURITES_FILE, FILE_APPEND);
+        if (wf) {
+            if (need_leading_nl) wf.write('\n');
+            uint32_t new_off = prev_size + (need_leading_nl ? 1u : 0u);
+            wf.println(song_path);
+            wf.close();
+            cached_fav_hashes.push_back(hash_path_ci(song_path));
+            cached_fav_offsets.push_back(new_off);
+            Serial.printf("[Favourites] Added (%d total): %s\n",
+                          (int)cached_fav_offsets.size(), song_path.c_str());
+        }
+        if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
+
+        fav_cache.invalidate();
+        if (active_playlist_files.is_fav_backed() && is_shuffle_enabled) {
+            init_shuffle_order(active_song_index);
+        }
+        return true;
+    } else {
+        // Streaming O(1) RAM removal: copy kept lines to /data/favourites.tmp and swap
+        const char* TMP_FAV_FILE = "/data/favourites.tmp";
+        std::vector<uint32_t> new_hashes;
+        std::vector<uint32_t> new_offsets;
+        if (cached_fav_offsets.size() > 1) {
+            new_hashes.reserve(cached_fav_offsets.size() - 1);
+            new_offsets.reserve(cached_fav_offsets.size() - 1);
+        }
+
+        int removed_idx = -1;
+        int cur_idx = 0;
+        bool write_ok = false;
+
+        if (SD.exists(FAVOURITES_FILE)) {
+            File rf = SD.open(FAVOURITES_FILE, FILE_READ);
+            File wf = SD.open(TMP_FAV_FILE, FILE_WRITE);
+            if (rf && wf) {
+                while (rf.available()) {
+                    String line = normalize_music_path(rf.readStringUntil('\n'));
+                    if (line.length() > 0) {
+                        if (line.equalsIgnoreCase(song_path)) {
+                            if (removed_idx < 0) removed_idx = cur_idx;
+                        } else {
+                            uint32_t off = (uint32_t)wf.position();
+                            wf.println(line);
+                            new_hashes.push_back(hash_path_ci(line));
+                            new_offsets.push_back(off);
+                        }
+                        cur_idx++;
                     }
                 }
+                write_ok = true;
             }
-            rf.close();
+            if (rf) rf.close();
+            if (wf) wf.close();
+
+            if (write_ok) {
+                SD.remove(FAVOURITES_FILE);
+                SD.rename(TMP_FAV_FILE, FAVOURITES_FILE);
+                cached_fav_hashes.swap(new_hashes);
+                cached_fav_offsets.swap(new_offsets);
+                cached_fav_hashes.shrink_to_fit();
+                cached_fav_offsets.shrink_to_fit();
+                Serial.printf("[Favourites] Removed (%d total): %s\n",
+                              (int)cached_fav_offsets.size(), song_path.c_str());
+            } else if (SD.exists(TMP_FAV_FILE)) {
+                SD.remove(TMP_FAV_FILE);
+            }
         }
-    }
+        if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
 
-    if (!already_exists) {
-        entries.push_back(song_path);
-        Serial.printf("[Favourites] Added: %s\n", song_path.c_str());
-    } else {
-        Serial.printf("[Favourites] Removed: %s\n", song_path.c_str());
-    }
+        fav_cache.invalidate();
 
-    File wf = SD.open(FAVOURITES_FILE, FILE_WRITE);
-    if (wf) {
-        for (const auto& entry : entries) {
-            wf.println(entry);
+        int new_total = (int)cached_fav_offsets.size();
+        if (active_playlist_files.is_fav_backed()) {
+            if (new_total == 0) {
+                active_song_index = 0;
+            } else {
+                if (removed_idx >= 0 && removed_idx < active_song_index) {
+                    active_song_index--;
+                }
+                if (active_song_index >= new_total) {
+                    active_song_index = new_total - 1;
+                }
+            }
+            if (is_shuffle_enabled) {
+                init_shuffle_order(new_total > 0 ? active_song_index : -1);
+            }
         }
-        wf.close();
+        if (current_playlist_files.is_fav_backed()) {
+            if (new_total == 0) {
+                selected_song_in_player = 0;
+                player_scroll_offset = 0;
+            } else {
+                if (selected_song_in_player >= new_total) {
+                    selected_song_in_player = new_total - 1;
+                }
+                if (player_scroll_offset > std::max(0, new_total - 5)) {
+                    player_scroll_offset = std::max(0, new_total - 5);
+                }
+            }
+        }
+        return false;
     }
-    if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
-
-    // Rebuild lightweight hash list in RAM (4 bytes per favourite)
-    cached_fav_hashes.clear();
-    cached_fav_hashes.reserve(entries.size());
-    for (const auto& entry : entries) {
-        cached_fav_hashes.push_back(hash_path_ci(entry));
-    }
-    cached_fav_hashes.shrink_to_fit();
-
-    favourites_list_dirty = true;
-    return !already_exists;
 }
 
 void load_and_play_favourites() {
     load_favourites_cache();
 
-    // Reuse already-verified Favourites playlist in RAM if nothing changed (zero SD access)
-    if (!favourites_list_dirty && active_playlist_path == "FAVOURITES" && !active_playlist_files.empty()) {
-        current_playlist_files = active_playlist_files;
-        current_playlist_files.shrink_to_fit();
-        Serial.printf("[Favourites] Reused %d favourite tracks from RAM (zero SD scan)\n", current_playlist_files.size());
-    } else if (!favourites_list_dirty && viewed_playlist_path == "FAVOURITES" && !current_playlist_files.empty()) {
-        Serial.printf("[Favourites] Reused %d viewed favourite tracks from RAM (zero SD scan)\n", current_playlist_files.size());
-    } else {
-        current_playlist_files.clear();
-        current_playlist_files.shrink_to_fit();
-        current_playlist_files.reserve(cached_fav_hashes.size());
-
-        sd_browsing_active = true;
-        if (audio_mutex != NULL) xSemaphoreTake(audio_mutex, 50 / portTICK_PERIOD_MS);
-        bool exists = SD.exists(FAVOURITES_FILE);
-        File f = exists ? SD.open(FAVOURITES_FILE, FILE_READ) : File();
-        if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
-
-        if (f) {
-            while (true) {
-                esp_task_wdt_reset();
-                if (audio_mutex != NULL) xSemaphoreTake(audio_mutex, 50 / portTICK_PERIOD_MS);
-                bool has_more = f.available();
-                String raw_line = has_more ? f.readStringUntil('\n') : "";
-                if (!has_more) {
-                    f.close();
-                    if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
-                    break;
-                }
-                if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
-
-                String line = normalize_music_path(raw_line);
-                if (line.length() > 0) {
-                    if (audio_mutex != NULL) xSemaphoreTake(audio_mutex, 50 / portTICK_PERIOD_MS);
-                    bool track_exists = SD.exists(line);
-                    if (audio_mutex != NULL) xSemaphoreGive(audio_mutex);
-                    if (track_exists) {
-                        String tempName = line;
-                        tempName.toLowerCase();
-                        FileType type = tempName.endsWith(".wav") ? WAV : MP3;
-                        current_playlist_files.push_back({line, type});
-                    }
-                }
-                vTaskDelay((is_playing ? 15 : 2) / portTICK_PERIOD_MS);
-            }
-        }
-        sd_browsing_active = false;
-        current_playlist_files.shrink_to_fit();
-        favourites_list_dirty = false;
-    }
-
+    // Instant zero-RAM-duplication bind to /data/favourites.txt offset index
+    current_playlist_files.use_favourites();
     viewed_playlist_path = "FAVOURITES";
     viewed_artist_name = "Favourites";
     viewed_album_name = "Favourites";
@@ -2559,14 +2854,12 @@ void load_and_play_favourites() {
                 selected_song_in_player = 0;
                 player_scroll_offset = 0;
             }
-            Serial.printf("[Favourites] Loaded %d favourite tracks (playback active, continuing)\n", current_playlist_files.size());
+            fav_cache_preload_window(player_scroll_offset);
+            Serial.printf("[Favourites] Bound %d favourite tracks via file-offset index (playback active, continuing)\n",
+                          (int)current_playlist_files.size());
         } else {
-            active_playlist_files.clear();
-            active_playlist_files.reserve(current_playlist_files.size());
-            active_playlist_files = current_playlist_files;
+            active_playlist_files = current_playlist_files; // O(1), zero path string copies
             active_playlist_path = "FAVOURITES";
-            active_artist_name = "Favourites";
-            active_album_name = "Favourites";
 
             // Favourites playlist defaults to SHUFFLE mode
             is_shuffle_enabled = true;
@@ -2577,10 +2870,12 @@ void load_and_play_favourites() {
             paused_song_position = 0;
             playback_stopped_by_user = false;
 
-            current_song_is_favourite = is_song_in_favourites(active_playlist_files[active_song_index].path);
-            play_song(active_playlist_files[active_song_index], 0);
-            Serial.printf("[Favourites] Loaded and started %d favourite tracks in SHUFFLE mode (starting with track %d: %s)\n",
-                          active_playlist_files.size(), active_song_index + 1, active_playlist_files[active_song_index].path.c_str());
+            fav_cache_preload_window(player_scroll_offset);
+            const Song& start_song = active_playlist_files[active_song_index];
+            current_song_is_favourite = is_song_in_favourites(start_song.path);
+            play_song(start_song, 0);
+            Serial.printf("[Favourites] Started %d favourite tracks in SHUFFLE mode via file-offset index (track %d: %s)\n",
+                          (int)active_playlist_files.size(), active_song_index + 1, start_song.path.c_str());
         }
     } else {
         if (!is_playing) {
@@ -3927,9 +4222,11 @@ void enter_charging_mode() {
     pending_connect = false;
     a2dp.end(true);
     Serial.println("[ChargingMode] Bluetooth radio disabled.");
+    Serial.flush(); // Finish UART TX before switching CPU/PLL clock so log characters aren't garbled
 
     // 5. Underclock CPU from 240 MHz -> 80 MHz (LEDC APB clock stays 80 MHz -> PWM unchanged)
     setCpuFrequencyMhz(80);
+    delay(5);
     Serial.printf("[ChargingMode] CPU underclocked to %u MHz | Free heap: %u bytes\n",
                   getCpuFrequencyMhz(), ESP.getFreeHeap());
 
@@ -3945,29 +4242,30 @@ void enter_charging_mode() {
         delay(25);
     }
 
-    unsigned long last_bat_ms = millis();
+    unsigned long last_bat_ms = millis() - 500;
     unsigned long last_anim_ms = millis();
     unsigned long last_log_ms = millis();
-    unsigned long exit_hold_start = 0;
+    unsigned long boot_press_start = 0;
 
-    // Self-contained minimal Charging Mode loop (screen ON, touch OFF, BT OFF, SD OFF)
+    // Self-contained minimal Charging Mode loop (touch OFF, BT OFF, SD OFF; tap BOOT to toggle screen)
     for (;;) {
         unsigned long now = millis();
 
-        // 1. Update battery voltage & UI every 1 second
-        if (now - last_bat_ms >= 1000) {
+        // 1. Update battery voltage & UI every 500ms for snappy USB plug/unplug detection
+        if (now - last_bat_ms >= 500) {
             last_bat_ms = now;
             int old_pct = current_battery_pct;
             bool old_chg = is_usb_charging;
             bool old_full = is_usb_full;
             update_battery_reading();
-            if (is_usb_charging != old_chg || is_usb_full != old_full || current_battery_pct != old_pct) {
+            if (is_display_on &&
+                (is_usb_charging != old_chg || is_usb_full != old_full || current_battery_pct != old_pct)) {
                 draw_charging_mode_ui(false, false);
             }
         }
 
-        // 2. Smooth Red -> Yellow -> Green bar animation every 350ms while actively charging
-        if (is_usb_charging && !is_usb_full && (now - last_anim_ms >= 350)) {
+        // 2. Smooth Red -> Yellow -> Green bar animation every 350ms while actively charging & screen ON
+        if (is_display_on && is_usb_charging && !is_usb_full && (now - last_anim_ms >= 350)) {
             last_anim_ms = now;
             bat_charge_anim_step = (bat_charge_anim_step + 1) % 7;
             draw_charging_mode_ui(false, true);
@@ -3979,33 +4277,53 @@ void enter_charging_mode() {
         // 4. Periodic 3-second serial status log
         if (now - last_log_ms >= 3000) {
             last_log_ms = now;
+            const char* scr_tag = is_display_on ? "" : " | SCREEN OFF";
             if (is_usb_charging) {
-                Serial.printf("[ChargingMode] Bat(USB): %s %d%% (%dmV) | CPU: %uMHz\n",
+                Serial.printf("[ChargingMode] Bat(USB): %s %d%% (%dmV) | CPU: %uMHz%s\n",
                               is_usb_full ? "FULL" : "CHG",
                               is_usb_full ? 100 : current_battery_pct,
-                              current_battery_mv, getCpuFrequencyMhz());
+                              current_battery_mv, getCpuFrequencyMhz(), scr_tag);
             } else {
-                Serial.printf("[ChargingMode] Bat(ADC): %d%% (%dmV) | Waiting for USB | CPU: %uMHz\n",
-                              current_battery_pct, current_battery_mv, getCpuFrequencyMhz());
+                Serial.printf("[ChargingMode] Bat(ADC): %d%% (%dmV) | Waiting for USB | CPU: %uMHz%s\n",
+                              current_battery_pct, current_battery_mv, getCpuFrequencyMhz(), scr_tag);
             }
         }
 
-        // 5. Hold BOOT for 3 seconds to cleanly reboot back into Winamp player
+        // 5. BOOT button: single tap toggles display ON/OFF (max charge speed); 3-second hold reboots into Winamp
         if (digitalRead(BTN_BOOT) == LOW) {
-            if (exit_hold_start == 0) {
-                exit_hold_start = now;
-            } else if (now - exit_hold_start >= 3000) {
-                tft.fillRect(0, 218, SCREEN_WIDTH, 20, TFT_BLACK);
-                tft.setTextSize(1);
-                tft.setTextColor(0x07FF, TFT_BLACK);
-                const char* msg = "Rebooting into Winamp...";
-                tft.drawString(msg, (SCREEN_WIDTH - tft.textWidth(msg)) / 2, 222);
+            if (boot_press_start == 0) {
+                boot_press_start = now;
+            } else if (now - boot_press_start >= 3000) {
+                if (is_display_on) {
+                    tft.fillRect(0, 218, SCREEN_WIDTH, 20, TFT_BLACK);
+                    tft.setTextSize(1);
+                    tft.setTextColor(0x07FF, TFT_BLACK);
+                    const char* msg = "Rebooting into Winamp...";
+                    tft.drawString(msg, (SCREEN_WIDTH - tft.textWidth(msg)) / 2, 222);
+                }
                 Serial.println("[ChargingMode] 3s BOOT hold detected -> Rebooting into Winamp...");
-                delay(250);
+                Serial.flush();
+                delay(200);
                 ESP.restart();
             }
-        } else {
-            exit_hold_start = 0;
+        } else if (boot_press_start != 0) {
+            unsigned long held_ms = now - boot_press_start;
+            boot_press_start = 0;
+            if (held_ms >= 40 && held_ms < 3000) {
+                if (is_display_on) {
+                    is_display_on = false;
+                    set_backlight_brightness(BRIGHTNESS_OFF);
+                    tft.writecommand(0x10); // ILI9341 Sleep In (GRAM preserved, ~0mA panel + backlight)
+                    Serial.println("[ChargingMode] Display OFF (tap BOOT to wake; RGB LED remains active)");
+                } else {
+                    tft.writecommand(0x11); // ILI9341 Sleep Out
+                    delay(120);
+                    is_display_on = true;
+                    set_backlight_brightness(BRIGHTNESS_DIM);
+                    draw_charging_mode_ui(true, false); // splash.bmp at y=20..84 is preserved in GRAM
+                    Serial.println("[ChargingMode] Display ON");
+                }
+            }
         }
 
         delay(35);
@@ -4549,8 +4867,9 @@ void process_touch(int tx, int ty) {
             if (active_idx >= 0 && active_idx < (int)current_playlist_files.size()) {
                 String song_path = current_playlist_files[active_idx].path;
                 bool is_fav = toggle_song_favourite(song_path);
-                current_song_is_favourite = is_fav;
-                draw_player_fav_button(is_fav);
+                bool shown_fav = current_playlist_files.is_fav_backed() ? !current_playlist_files.empty() : is_fav;
+                current_song_is_favourite = shown_fav;
+                draw_player_fav_button(shown_fav);
                 draw_player_playlist_rows();
                 touch_ignore_until = millis() + 400;
                 return;
@@ -4804,8 +5123,6 @@ void handle_button_press(Button button) {
                 if (!current_playlist_files.empty() && selected_song_in_player < (int)current_playlist_files.size()) {
                     active_playlist_files = current_playlist_files;
                     active_playlist_path = viewed_playlist_path;
-                    active_artist_name = viewed_artist_name;
-                    active_album_name = viewed_album_name;
                     active_song_index = selected_song_in_player;
                     if (active_playlist_path == "FAVOURITES") {
                         is_shuffle_enabled = true;
@@ -4831,8 +5148,6 @@ void handle_button_press(Button button) {
             } else if (!current_playlist_files.empty() && selected_song_in_player < (int)current_playlist_files.size()) {
                 active_playlist_files = current_playlist_files;
                 active_playlist_path = viewed_playlist_path;
-                active_artist_name = viewed_artist_name;
-                active_album_name = viewed_album_name;
                 active_song_index = selected_song_in_player;
                 if (active_playlist_path == "FAVOURITES") {
                     is_shuffle_enabled = true;
@@ -4984,8 +5299,6 @@ void handle_button_press(Button button) {
                             // Audio is not active: start playback of track 0
                             active_playlist_files = current_playlist_files;
                             active_playlist_path = viewed_playlist_path;
-                            active_artist_name = viewed_artist_name;
-                            active_album_name = viewed_album_name;
                             active_song_index = 0;
                             selected_song_in_player = 0;
                             player_scroll_offset = 0;
@@ -5035,8 +5348,6 @@ void handle_button_press(Button button) {
                 if (total > 0 && selected_song_in_player < total) {
                     active_playlist_files = current_playlist_files;
                     active_playlist_path = viewed_playlist_path;
-                    active_artist_name = viewed_artist_name;
-                    active_album_name = viewed_album_name;
                     active_song_index = selected_song_in_player;
                     if (active_playlist_path == "FAVOURITES") {
                         is_shuffle_enabled = true;

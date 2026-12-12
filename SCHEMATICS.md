@@ -26,8 +26,8 @@ This document details the hardware architecture, pin mapping, SPI bus partitioni
 |   |                       |   CLK:25, CS:33       | Interrupt: GPIO 36        |   |
 |   |                       |                       +---------------------------+   |
 |   |   ADC1_CH6 (GPIO 34)  |<-- Onboard 100k/100k BAT_ADC Divider (1:2 ratio)      |
-|   |   BTN_BOOT (GPIO 0)   |<-- Pocket Mode Lock/Unlock & Splash Dismiss           |
-|   |   GPIO 22, 16, 17     |--> Onboard RGB LED (forced HIGH = OFF)                |
+|   |   BTN_BOOT (GPIO 0)   |<-- Pocket Mode, Charging Mode (3s Hold) & Splash Skip |
+|   |   GPIO 22, 16 / 17    |--> RGB LED (22/16 PWM USB Glow, OFF on bat; 17 HIGH)  |
 |   |   GPIO 4 / GPIO 26    |--> FM8002E Speaker Amp (GPIO 4 HIGH = Shutdown, 26 LOW)|
 |   +-----------------------+                                                       |
 |                                                                                   |
@@ -46,7 +46,7 @@ The ESP32 has two general-purpose hardware SPI controllers (**HSPI / SPI2** and 
 
 1. **Hardware HSPI (TFT LCD — 40 MHz):** Dedicated exclusively to the ILI9341 320×240 panel for flicker-free spectrum bars, 7-segment LED clock updates, and smooth list marquee scrolling.
 2. **Hardware VSPI (MicroSD — 20 MHz):** Dedicated exclusively to FAT32 reads from `/data` and `/mp3`, protected by `audio_mutex` with audio-friendly yield intervals when scanning album tracks.
-3. **Software Bit-Bang SPI (Touchscreen):** The XPT2046 resistive touch controller (`src/cyd_touch.h`) uses GPIO 25, 32, 33, 39 (with `T_IRQ` on GPIO 36), a 3-sample median filter, and post-verification against backlight PWM EMI. Touch polling is completely bypassed while **Pocket Mode** is active.
+3. **Software Bit-Bang SPI (Touchscreen):** The XPT2046 resistive touch controller (`src/cyd_touch.h`) uses GPIO 25, 32, 33, 39 (with `T_IRQ` on GPIO 36), a 3-sample median filter, and post-verification against backlight PWM EMI. Touch polling is completely bypassed while **Pocket Mode** or **Charging Mode** is active.
 
 ---
 
@@ -71,7 +71,7 @@ The ESP32 has two general-purpose hardware SPI controllers (**HSPI / SPI2** and 
 | | `TOUCH_CS` | **GPIO 33** | Bit-Bang SPI | XPT2046 `T_CS` |
 | | `TOUCH_IRQ` | **GPIO 36** | Input | XPT2046 `T_IRQ` (`SENSOR_VP`, input only) |
 | **Battery ADC** | `BATTERY_ADC_PIN` | **GPIO 34** | ADC1_CH6 | Onboard 100 kΩ / 100 kΩ `BAT_ADC` divider (BT-safe) |
-| **BOOT Button** | `BTN_BOOT` | **GPIO 0** | Input Pullup | Pocket Mode toggle & splash early-dismiss |
+| **BOOT Button** | `BTN_BOOT` | **GPIO 0** | Input Pullup | Short press: Pocket Mode (or display toggle in Charging Mode); 3s hold: Charging Mode / exit |
 | **RGB LED** | `LED_RED` | **GPIO 22** | LEDC PWM Ch 1 | Active-LOW on E32R28T; USB charging glow (OFF on battery) |
 | | `LED_GREEN` | **GPIO 16** | LEDC PWM Ch 2 | Active-LOW; USB charging glow / steady green at 100% (OFF on battery) |
 | | `LED_BLUE` | **GPIO 17** | Output (`HIGH`) | Active-LOW; held `HIGH` (OFF) at boot |
@@ -143,9 +143,10 @@ The ESP32-32E (E32R28T) routes `BAT+` through an onboard `100 kΩ / 100 kΩ` res
 
 ### Smart USB Charging Detection (Without a VBUS Pin)
 Because the board has no dedicated VBUS-sense GPIO, the firmware distinguishes USB charging from battery discharge using `BAT_ADC` behavior:
-- **USB Detection:** Enters charging mode on 3 consecutive 1-second samples at `≥ 4195 mV`, a sustained `+40 mV` (3s) upward jump when plugging USB into a low-IR LiPo (`+100 mV` threshold during the 15-second load-decrease cooldown), or a steady `+16 mV` (8s) EMA climb above the resting floor (catching boards that boot already plugged into USB).
-- **Charging UI & Tap-to-Peek:** Shows **`USB`** with a Red → Yellow → Green animated bar while charging, switching to static full green once `≥ 4170 mV` immediately **or** after holding steady (`±3 mV`) at `≥ 4130 mV` for 5 minutes (TP4054 CV plateau). Tapping the battery icon while charging peeks the live `%` for 5 seconds without interrupting the charging animation.
-- **Unplug & TP4054 Standby Handling:** Once full (`is_usb_full`), tolerates gentle TP4054 standby relaxation down to `4090 mV` without flapping — exiting immediately to battery mode on a sharp 1-second unplug drop (`≥ 25 mV`), backlight **wake-sag** (`≥ 12 mV`), or discharge below `4090 mV` (or `≥ 18 mV` drop below peak while mid-charge).
+- **USB Detection (Normal Mode — 1 s polling):** Enters charging mode on 3 consecutive samples at `≥ 4195 mV`, a sustained `+40 mV` (3 s) upward jump when plugging USB into a low-IR LiPo (`+100 mV` threshold during the 15-second load-decrease cooldown), or a steady `+16 mV` (8 s) EMA climb above the resting floor (catching boards that boot already plugged into USB).
+- **USB Detection (Charging Mode — 500 ms polling, BT/SD OFF, 80 MHz):** Uses the quiet constant-load baseline for faster detection: `2.5 s` entry settle (overridden immediately by any `≥ 25 mV` single-sample step), `+22 mV` jump over `2` samples (~1.0 s), `+4 mV` raw climb over `6` samples (3.0 s), or `≥ 4170 mV` over `3` samples (1.5 s). Single-press `BOOT` toggles the ILI9341 display & backlight OFF/ON while keeping the RGB charging LED active.
+- **Charging Percentage & UI:** Subtracts a **`75 mV` charging overpotential offset** while actively charging and caps displayed `%` at **`99%`** (allowing smooth `1%` upward steps), snapping cleanly to **`100%`** + static full green once `≥ 4170 mV` immediately **or** after holding steady (`±3 mV`) at `≥ 4130 mV` for 5 minutes (TP4054 CV plateau). Tapping the footer battery icon in normal mode peeks the live `%` for 5 seconds without interrupting the charging animation.
+- **Unplug & TP4054 Standby Handling:** Once full (`is_usb_full`), tolerates gentle TP4054 standby relaxation down to `4090 mV` without flapping — exiting immediately to battery mode on a sharp unplug drop (`≥ 25 mV`), backlight **wake-sag** (`≥ 12 mV`), or discharge below `4090 mV` (or `≥ 18 mV` drop below peak while mid-charge).
 
 ---
 
@@ -162,7 +163,7 @@ Because the board has no dedicated VBUS-sense GPIO, the firmware distinguishes U
 
 The firmware strictly limits all SD card I/O to two directories:
 - **`/data/`** — System files only:
-  - `splash.bmp` (optional 320×240 boot splash; also supports `boot.bmp`, `splash.bin`, `splash.raw`)
+  - `splash.bmp` (optional boot splash up to 320×240, centered 1:1; also supports `boot.bmp`, `splash.bin`, `splash.raw`)
   - `bt_devices.txt` (up to 10 saved Bluetooth speakers in `MAC|Name` format)
-  - `favourites.txt` (list of favourite track paths under `/mp3/...`)
+  - `favourites.txt` (favourite track paths under `/mp3/...`; indexed at boot via 4-byte line offsets + 4-byte FNV-1a hashes with a 5-row RAM cache and O(1)-RAM streaming add/remove)
 - **`/mp3/`** — Music library (`Artist/Album/*.mp3` or `*.wav`). Preloaded into a compact ~2 KB RAM index during the boot splash screen; no `.dat` cache files are written to the card.

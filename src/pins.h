@@ -34,7 +34,7 @@
 #define TOUCH_RAW_Y_MAX  3800
 #define TOUCH_PRESSURE_THRESHOLD 700 // Z threshold for valid press (rejects backlight PWM EMI)
 
-// --- 4. Onboard BOOT Button (Pocket Mode toggle & splash early-dismiss) ---
+// --- 4. Onboard BOOT Button (Pocket Mode toggle, Charging Mode 3s hold / screen toggle, & splash dismiss) ---
 #define BTN_BOOT      0
 
 // --- 5. Onboard RGB LED (Active-LOW: HIGH = OFF, LOW = ON) ---
