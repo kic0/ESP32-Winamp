@@ -1640,9 +1640,9 @@ void restore_bg_region(int rx, int ry, int rw, int rh) {
 #define USB_PLUG_JUMP_MV         40    // Sustained 3s upward jump when USB plugs into low-IR 1S LiPo
 #define USB_PLUG_BIG_JUMP_MV     100   // Sustained 3s upward jump threshold during load-decrease cooldown
 #define USB_PLUG_CLIMB_MV        16    // Sustained 8s EMA climb above steady-load floor (fast boot-on-USB detect)
-#define USB_FULL_ENTER_MV        4170   // Reached 100% full charge on USB (immediate) -> static green
-#define USB_FULL_PLATEAU_MV      4130   // CV plateau floor (switches to FULL if flat +-3mV for 5 min)
-#define USB_FULL_PLATEAU_MS      300000 // 5 minutes flat at >= 4130mV -> 100% full charge on USB
+#define USB_FULL_ENTER_MV        4195   // Reached 100% full charge on USB (~4.20V, immediate) -> static green
+#define USB_FULL_PLATEAU_MV      4180   // CV plateau floor (switches to FULL if flat +-3mV for 5 min)
+#define USB_FULL_PLATEAU_MS      300000 // 5 minutes flat at >= 4180mV -> 100% full charge on USB
 #define USB_FULL_STANDBY_MIN_MV  4090   // TP4054 standby relaxation floor while still on USB (stays FULL above this)
 #define USB_LOAD_COOLDOWN_MS     15000  // Ignore small (<100mV) voltage rebound for 15s after load decreases
 #define USB_CHARGE_OFFSET_MV     75     // TP4054 charging overpotential vs under-load discharge curve (~75mV)
