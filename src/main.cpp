@@ -461,6 +461,10 @@ bool is_vol_overlay_open = false;
 unsigned long vol_overlay_last_interaction = 0;
 String connected_bt_name = "";
 
+extern "C" void ccall_a2d_app_heart_beat(TIMER_ARG_TYPE arg);
+extern "C" int32_t ccall_bt_app_a2d_data_cb(uint8_t *data, int32_t len);
+void esp_bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param);
+
 class AppA2DPSource : public BluetoothA2DPSource {
 public:
     // Override set_volume so AVRCP responses/notifications NEVER echo SET_ABSOLUTE_VOLUME back to peer
@@ -473,6 +477,9 @@ public:
 
     // Cleanly start/resume A2DP media stream without colliding CHECK_SRC_RDY + START commands
     void ensure_media_started() {
+        if (s_a2d_state != APP_AV_STATE_CONNECTED) {
+            s_a2d_state = APP_AV_STATE_CONNECTED;
+        }
         if (s_media_state == 0) { // APP_AV_MEDIA_STATE_IDLE: let ACK handler issue START and advance s_media_state
             esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
         } else if (s_media_state != 3) { // Avoid interfering with APP_AV_MEDIA_STATE_STOPPING (disconnect)
@@ -490,6 +497,102 @@ public:
     }
 
 protected:
+    // Override stack-up handler to eliminate ESP32-A2DP's hardcoded 10s blocking delay,
+    // disable unsolicited discoverability/advertising, and prevent rogue internal discovery scans.
+    void av_hdl_stack_evt(uint16_t event, void *p_param) override {
+        if (event == 0) { // BT_APP_EVT_STACK_UP
+            esp_bt_gap_set_device_name(dev_name);
+            esp_bt_gap_register_callback(ccall_app_gap_callback);
+
+            esp_avrc_ct_init();
+            esp_avrc_ct_register_callback(ccall_app_rc_ct_callback);
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 0, 0)
+            if (is_passthru_active) {
+                esp_avrc_tg_init();
+                esp_avrc_tg_register_callback(ccall_app_rc_tg_callback);
+            }
+            esp_avrc_rn_evt_cap_mask_t evt_set = {0};
+            for (auto evt : avrc_rn_events) {
+                esp_avrc_rn_evt_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &evt_set, evt);
+            }
+            esp_avrc_tg_set_rn_evt_cap(&evt_set);
+#endif
+
+            esp_a2d_source_init();
+            esp_a2d_register_callback(&ccall_app_a2d_callback);
+            esp_a2d_source_register_data_callback(&ccall_bt_app_a2d_data_cb);
+
+            // Source-only player: stay non-connectable & non-discoverable (no advertising)
+            esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+            s_a2d_state = APP_AV_STATE_UNCONNECTED;
+            s_media_state = 0;
+
+            s_tmr = xTimerCreate("connTmr", (10000 / portTICK_PERIOD_MS), pdTRUE,
+                                 nullptr, ccall_a2d_app_heart_beat);
+            xTimerStart(s_tmr, portMAX_DELAY);
+            Serial.println("[BT] Stack UP (source-only, non-discoverable, instant ready)");
+        }
+    }
+
+    // Route discovery/name events to our UI handler while preserving PIN/SSP pairing & ACL disconnect events
+    void app_gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) override {
+        switch (event) {
+            case ESP_BT_GAP_DISC_RES_EVT:
+            case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
+            case ESP_BT_GAP_READ_REMOTE_NAME_EVT:
+                esp_bt_gap_cb(event, param);
+                break;
+            case ESP_BT_GAP_AUTH_CMPL_EVT:
+                if (param->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS) {
+                    Serial.printf("[BT] Auth success: %s\n", (char*)param->auth_cmpl.device_name);
+                } else {
+                    Serial.printf("[BT] Auth failed, status=%d\n", param->auth_cmpl.stat);
+                }
+                break;
+            case ESP_BT_GAP_PIN_REQ_EVT:
+                Serial.println("[BT] PIN request -> replying with default PIN");
+                esp_bt_gap_pin_reply(param->pin_req.bda, true, pin_code_len, pin_code);
+                break;
+            case ESP_BT_GAP_CFM_REQ_EVT:
+                Serial.println("[BT] SSP confirm request -> accepting");
+                esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
+                break;
+#if ESP_IDF_VERSION > ESP_IDF_VERSION_VAL(4, 4, 4)
+            case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
+                Serial.println("[BT] ACL link dropped");
+                if (connection_state != ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+                    connection_state = ESP_A2D_CONNECTION_STATE_DISCONNECTED;
+                    s_a2d_state = APP_AV_STATE_UNCONNECTED;
+                    s_media_state = 0;
+                    if (connection_state_callback != nullptr) {
+                        connection_state_callback(connection_state, connection_state_obj);
+                    }
+                }
+                break;
+#endif
+            default:
+                break;
+        }
+    }
+
+    // Keep ESP32-A2DP's internal s_a2d_state strictly in sync with Bluedroid connection events
+    void bt_app_av_sm_hdlr(uint16_t event, void *param) override {
+        if (event == ESP_A2D_CONNECTION_STATE_EVT && param != nullptr) {
+            esp_a2d_cb_param_t *a2d = (esp_a2d_cb_param_t *)param;
+            if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+                s_a2d_state = APP_AV_STATE_CONNECTED;
+                s_media_state = 0;
+            } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTING) {
+                s_a2d_state = APP_AV_STATE_CONNECTING;
+            } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+                s_a2d_state = APP_AV_STATE_UNCONNECTED;
+                s_media_state = 0;
+            }
+        }
+        BluetoothA2DPSource::bt_app_av_sm_hdlr(event, param);
+    }
+
     // Override AVRCP notification handler per AVRCP 1.6 spec: accept peer volume without echoing SET_ABSOLUTE_VOLUME
     void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *event_parameter) override {
         if (event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
@@ -585,6 +688,7 @@ int16_t pcm_buffer[PCM_BUF_SIZE]; // Zero-copy ring buffer (~46ms stereo PCM at 
 int32_t pcm_read_pos = 0;
 int32_t pcm_write_pos = 0;
 int32_t pcm_buffer_len = 0;
+volatile bool wav_first_read_logged = false;
 
 // Lightweight fixed-point (16.16) linear resampler state for non-44.1kHz MP3s (e.g. 48kHz, 32kHz, 22.05kHz)
 uint32_t resamp_phase = 0;
@@ -705,8 +809,10 @@ bool parse_wav_header(String path, WavHeader &header) {
             file.readBytes((char*)&header.bit_depth, 2);
             header.audio_format = format;
             found_fmt = true;
-            if (chunk_size > 16) {
-                file.seek(file.position() + (chunk_size - 16));
+            uint32_t rem = (chunk_size > 16) ? (chunk_size - 16) : 0;
+            rem += (chunk_size & 1); // RIFF chunks are 2-byte aligned
+            if (rem > 0) {
+                file.seek(file.position() + rem);
             }
         } else if (memcmp(chunk_id, "data", 4) == 0) {
             header.data_offset = file.position();
@@ -714,7 +820,7 @@ bool parse_wav_header(String path, WavHeader &header) {
             found_data = true;
             break;
         } else {
-            file.seek(file.position() + chunk_size);
+            file.seek(file.position() + chunk_size + (chunk_size & 1));
         }
     }
     file.close();
@@ -729,13 +835,22 @@ int32_t get_wav_data_frames(Frame *frame, int32_t frame_count) {
     if (xSemaphoreTake(audio_mutex, 25 / portTICK_PERIOD_MS) == pdTRUE) {
         if (audioFile && audioFile.available()) {
             int bytes_per_sample = (diag_bits_per_sample > 0) ? (diag_bits_per_sample / 8) : 2;
-            int channels = (diag_channels > 0) ? diag_channels : 2;
+            if (bytes_per_sample > 2) bytes_per_sample = 2; // Prevent frame[] buffer overflow on 24/32-bit files
+            int channels = (diag_channels == 1) ? 1 : 2;
             int bytes_per_frame = channels * bytes_per_sample;
             if (bytes_per_frame <= 0) bytes_per_frame = 4;
             int bytes_to_read = frame_count * bytes_per_frame;
             int bytes_read = audioFile.read((uint8_t*)frame, bytes_to_read);
-            result = bytes_read / bytes_per_frame;
+            if (bytes_read > 0) {
+                result = bytes_read / bytes_per_frame;
+            }
             current_file_position = audioFile.position();
+
+            if (!wav_first_read_logged) {
+                wav_first_read_logged = true;
+                Serial.printf("[WAV] First audio cb: req=%d got=%d frames (bytes=%d pos=%lu)\n",
+                              (int)frame_count, (int)result, bytes_read, (unsigned long)current_file_position);
+            }
 
             if (channels == 1 && result > 0) {
                 // If mono, expand in-place backwards
@@ -766,6 +881,7 @@ int32_t get_wav_data_frames(Frame *frame, int32_t frame_count) {
         }
         xSemaphoreGive(audio_mutex);
     }
+
     return result;
 }
 
@@ -887,10 +1003,9 @@ void pcm_data_callback(MP3FrameInfo &info, short *pcm_buffer_cb, size_t len, voi
         }
         pcm_write_pos = wpos;
         pcm_buffer_len += (in_frames * 2);
-    } else {
-        // Non-44.1kHz sample rate (e.g. 48kHz, 32kHz, 24kHz, 22.05kHz, 16kHz):
-        // Pure-integer 16.16 fixed-point linear interpolation to 44.1kHz stereo for Bluetooth A2DP
-        int in_frames = (ch == 2) ? ((int)len / 2) : (int)len;
+    } else if (ch == 2) {
+        // Fast branch-free non-44.1kHz stereo resampler (48kHz, 32kHz, 22.05kHz -> 44.1kHz stereo)
+        int in_frames = (int)len / 2;
         if (in_frames <= 0) return;
 
         uint32_t step = (uint32_t)(((uint64_t)sr << 16) / 44100ULL);
@@ -900,39 +1015,32 @@ void pcm_data_callback(MP3FrameInfo &info, short *pcm_buffer_cb, size_t len, voi
         int32_t wpos = pcm_write_pos;
         int written = 0;
 
-        while (resamp_phase < limit && space_left >= 2) {
-            uint32_t idx = resamp_phase >> 16;
-            uint32_t frac = resamp_phase & 0xFFFF;
-
-            int16_t l0, r0, l1, r1;
-            if (ch == 2) {
-                l1 = pcm_buffer_cb[idx * 2];
-                r1 = pcm_buffer_cb[idx * 2 + 1];
-                if (idx == 0) {
-                    l0 = resamp_has_prev ? resamp_prev_l : l1;
-                    r0 = resamp_has_prev ? resamp_prev_r : r1;
-                } else {
-                    l0 = pcm_buffer_cb[(idx - 1) * 2];
-                    r0 = pcm_buffer_cb[(idx - 1) * 2 + 1];
-                }
-            } else {
-                l1 = pcm_buffer_cb[idx];
-                r1 = l1;
-                if (idx == 0) {
-                    l0 = resamp_has_prev ? resamp_prev_l : l1;
-                    r0 = l0;
-                } else {
-                    l0 = pcm_buffer_cb[idx - 1];
-                    r0 = l0;
-                }
-            }
-
-            int16_t out_l = (int16_t)(l0 + (((int32_t)(l1 - l0) * (int32_t)frac) >> 16));
-            int16_t out_r = (int16_t)(r0 + (((int32_t)(r1 - r0) * (int32_t)frac) >> 16));
-
-            pcm_buffer[wpos] = out_l;
+        int32_t prev_l = resamp_has_prev ? resamp_prev_l : pcm_buffer_cb[0];
+        int32_t prev_r = resamp_has_prev ? resamp_prev_r : pcm_buffer_cb[1];
+        int32_t first_l = pcm_buffer_cb[0];
+        int32_t first_r = pcm_buffer_cb[1];
+        while (resamp_phase < 65536 && space_left >= 2) {
+            int32_t frac = (int32_t)(resamp_phase & 0xFFFF);
+            pcm_buffer[wpos] = (int16_t)(prev_l + (((first_l - prev_l) * frac) >> 16));
             wpos = (wpos + 1) & PCM_BUF_MASK;
-            pcm_buffer[wpos] = out_r;
+            pcm_buffer[wpos] = (int16_t)(prev_r + (((first_r - prev_r) * frac) >> 16));
+            wpos = (wpos + 1) & PCM_BUF_MASK;
+            written += 2;
+            space_left -= 2;
+            resamp_phase += step;
+        }
+
+        while (resamp_phase < limit && space_left >= 2) {
+            uint32_t idx2 = (resamp_phase >> 16) << 1;
+            int32_t frac = (int32_t)(resamp_phase & 0xFFFF);
+            int32_t l0 = pcm_buffer_cb[idx2 - 2];
+            int32_t r0 = pcm_buffer_cb[idx2 - 1];
+            int32_t l1 = pcm_buffer_cb[idx2];
+            int32_t r1 = pcm_buffer_cb[idx2 + 1];
+
+            pcm_buffer[wpos] = (int16_t)(l0 + (((l1 - l0) * frac) >> 16));
+            wpos = (wpos + 1) & PCM_BUF_MASK;
+            pcm_buffer[wpos] = (int16_t)(r0 + (((r1 - r0) * frac) >> 16));
             wpos = (wpos + 1) & PCM_BUF_MASK;
             written += 2;
             space_left -= 2;
@@ -942,13 +1050,57 @@ void pcm_data_callback(MP3FrameInfo &info, short *pcm_buffer_cb, size_t len, voi
         pcm_write_pos = wpos;
         pcm_buffer_len += written;
 
-        if (ch == 2) {
-            resamp_prev_l = pcm_buffer_cb[(in_frames - 1) * 2];
-            resamp_prev_r = pcm_buffer_cb[(in_frames - 1) * 2 + 1];
-        } else {
-            resamp_prev_l = pcm_buffer_cb[in_frames - 1];
-            resamp_prev_r = resamp_prev_l;
+        resamp_prev_l = pcm_buffer_cb[(in_frames - 1) * 2];
+        resamp_prev_r = pcm_buffer_cb[(in_frames - 1) * 2 + 1];
+        resamp_has_prev = true;
+        resamp_phase = (resamp_phase >= limit) ? (resamp_phase - limit) : 0;
+    } else {
+        // Non-44.1kHz mono resampler -> 44.1kHz stereo
+        int in_frames = (int)len;
+        if (in_frames <= 0) return;
+
+        uint32_t step = (uint32_t)(((uint64_t)sr << 16) / 44100ULL);
+        if (step == 0) step = 65536;
+
+        uint32_t limit = (uint32_t)in_frames << 16;
+        int32_t wpos = pcm_write_pos;
+        int written = 0;
+
+        int32_t prev_s = resamp_has_prev ? resamp_prev_l : pcm_buffer_cb[0];
+        int32_t first_s = pcm_buffer_cb[0];
+        while (resamp_phase < 65536 && space_left >= 2) {
+            int32_t frac = (int32_t)(resamp_phase & 0xFFFF);
+            int16_t out_s = (int16_t)(prev_s + (((first_s - prev_s) * frac) >> 16));
+            pcm_buffer[wpos] = out_s;
+            wpos = (wpos + 1) & PCM_BUF_MASK;
+            pcm_buffer[wpos] = out_s;
+            wpos = (wpos + 1) & PCM_BUF_MASK;
+            written += 2;
+            space_left -= 2;
+            resamp_phase += step;
         }
+
+        while (resamp_phase < limit && space_left >= 2) {
+            uint32_t idx = resamp_phase >> 16;
+            int32_t frac = (int32_t)(resamp_phase & 0xFFFF);
+            int32_t s0 = pcm_buffer_cb[idx - 1];
+            int32_t s1 = pcm_buffer_cb[idx];
+            int16_t out_s = (int16_t)(s0 + (((s1 - s0) * frac) >> 16));
+
+            pcm_buffer[wpos] = out_s;
+            wpos = (wpos + 1) & PCM_BUF_MASK;
+            pcm_buffer[wpos] = out_s;
+            wpos = (wpos + 1) & PCM_BUF_MASK;
+            written += 2;
+            space_left -= 2;
+            resamp_phase += step;
+        }
+
+        pcm_write_pos = wpos;
+        pcm_buffer_len += written;
+
+        resamp_prev_l = pcm_buffer_cb[in_frames - 1];
+        resamp_prev_r = resamp_prev_l;
         resamp_has_prev = true;
         resamp_phase = (resamp_phase >= limit) ? (resamp_phase - limit) : 0;
     }
@@ -2979,30 +3131,21 @@ void setup() {
     Serial.printf("[Memory] Free heap after decoder: %u bytes (max block: %u)\n", 
                   ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 
-    // 8. Initialize Bluetooth A2DP Source
+    // 8. Initialize Bluetooth A2DP Source (source-only, non-discoverable, instant stack-up)
     Serial.println("Starting Bluetooth A2DP source...");
     a2dp.set_local_name("espWINAMP");
     a2dp.set_auto_reconnect(false); // Controlled auto-connection handled explicitly by Winamp discovery logic
-    a2dp.set_discoverability(ESP_BT_GENERAL_DISCOVERABLE);
     a2dp.set_avrc_passthru_command_callback(bt_avrc_passthru_cb);
     a2dp.set_volume_control(&linear_volume);
     a2dp.set_on_connection_state_changed(bt_connection_state_cb);
     a2dp.set_on_audio_state_changed(bt_audio_state_cb);
     a2dp.set_task_core(1);
     a2dp.set_task_priority(2);
-    a2dp.start("espWINAMP");
-
-    esp_bt_gap_set_device_name("espWINAMP");
-    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-
-    esp_err_t err;
-    if ((err = esp_bt_gap_register_callback(esp_bt_gap_cb)) != ESP_OK) {
-        Serial.printf("esp_bt_gap_register_callback() FAILED: %s\n", esp_err_to_name(err));
-    }
+    a2dp.start(std::vector<const char*>{});
 
     last_activity_time = millis();
     ui_dirty = true;
-    delay(800);
+    delay(400);
 }
 
 // =========================================================================
@@ -3444,14 +3587,22 @@ void play_wav(String filename, unsigned long seek_position) {
     xSemaphoreGive(audio_mutex);
 
     WavHeader header;
-    if (!parse_wav_header(filename, header)) return;
+    if (!parse_wav_header(filename, header)) {
+        Serial.printf("[WAV] Failed to parse WAV header: %s\n", filename.c_str());
+        return;
+    }
 
+    xSemaphoreTake(audio_mutex, portMAX_DELAY);
     audioFile = SD.open(filename);
-    if (!audioFile) return;
+    if (!audioFile) {
+        xSemaphoreGive(audio_mutex);
+        Serial.printf("[WAV] Failed to open WAV file: %s\n", filename.c_str());
+        return;
+    }
 
     current_file_size = audioFile.size();
-    current_file_position = audioFile.position();
     song_finished = false;
+    wav_first_read_logged = false;
 
     audioFile.seek(header.data_offset);
     if (seek_position > 0) {
@@ -3463,9 +3614,13 @@ void play_wav(String filename, unsigned long seek_position) {
     diag_bits_per_sample = header.bit_depth;
     diag_channels = header.num_channels;
 
-    xSemaphoreTake(audio_mutex, portMAX_DELAY);
     a2dp.set_data_callback_in_frames(get_wav_data_frames);
     xSemaphoreGive(audio_mutex);
+
+    Serial.printf("[WAV] Opened %s | fmt=%u %uHz %ubit ch=%u data_off=%lu size=%lu\n",
+                  filename.c_str(), header.audio_format, (unsigned)header.sample_rate,
+                  header.bit_depth, header.num_channels, (unsigned long)header.data_offset,
+                  (unsigned long)current_file_size);
 
     if (is_bt_connected && current_audio_stream_state != ESP_A2D_AUDIO_STATE_STARTED) {
         last_a2dp_start_req_ms = millis();
@@ -3566,8 +3721,7 @@ void handle_bt_disconnect() {
     apply_volume(current_volume, false);
     current_audio_stream_state = ESP_A2D_AUDIO_STATE_STOPPED;
 
-    // 4. Restore BT discoverability & return to BT_DISCOVERY
-    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+    // 4. Return to BT_DISCOVERY (stay non-discoverable as an A2DP source)
     currentState = BT_DISCOVERY;
     reset_bt_discovery_list();
     ui_dirty = true;
@@ -3594,17 +3748,6 @@ void exit_pocket_mode() {
 // Main Loop
 // =========================================================================
 void loop() {
-    // Ensure BT advertisement as 'espWINAMP' remains active while disconnected
-    static bool scan_mode_ensured = false;
-    if (!scan_mode_ensured && millis() > 12000) {
-        scan_mode_ensured = true;
-        if (!is_bt_connected) {
-            esp_bt_gap_set_device_name("espWINAMP");
-            esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-            Serial.println("[BT] Advertising ensured: Discoverable as 'espWINAMP'");
-        }
-    }
-
     // Handle asynchronous BT disconnect: wake display, return to discovery, and trigger inquiry immediately
     if (pending_bt_disconnect) {
         pending_bt_disconnect = false;
@@ -4715,13 +4858,12 @@ void bt_connection_state_cb(esp_a2d_connection_state_t state, void* ptr) {
         is_connecting = true;
         is_bt_connected = false;
     } else {
-        if (is_bt_connected) {
+        if (is_bt_connected || (currentState != BT_DISCOVERY && currentState != BT_CONNECTING)) {
             pending_bt_disconnect = true;
         }
         is_bt_connected = false;
         is_connecting = false;
         current_audio_stream_state = ESP_A2D_AUDIO_STATE_STOPPED;
-        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
     }
     ui_dirty = true;
 }
