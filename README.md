@@ -268,3 +268,13 @@ pio device monitor -b 115200
 ## License
 
 This project is open-source software licensed under the MIT License. Winamp skin graphics are based on the classic Winamp 2.x skin by Nullsoft.
+
+## Donations
+
+XMR: 46hHveE5bAQHv6AE9bbYSJMsJupA2je1BFBUYLmMp899i2yMC8MEn35QiUEZiS2Scd5QGKFrcDk5yZCxL91Rtm9FAz44MMA
+
+BTC: bc1qu8ykfkqp3t8l7k37fanznh8wj5wuewdmvwfrs2
+
+## Disclaimer
+
+This software was developed with the help of AI LLM models, no warranty or support is to be expected.
