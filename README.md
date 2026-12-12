@@ -47,10 +47,14 @@ Combining the classic 1990s desktop audio aesthetic with modern portable embedde
 - **UTF-8 Transliteration & Natural Sorting:** Automatically transliterates Portuguese and European accented characters (`ã, á, à, â, õ, ó, é, í, ú, ç, ñ`, etc.) to clean display ASCII while keeping original UTF-8 paths on SD, and sorts tracks naturally (`1, 2, ..., 9, 10, 11`).
 
 ### Portability, Pocket Mode & Battery Management
-- **Pocket Mode (`BOOT` Button / GPIO 0):**
-  - Press the onboard `BOOT` button at any time to lock the player into **Pocket Mode**: puts the ILI9341 LCD driver IC to sleep (`0x10`), turns off the backlight (`0%`), and disables touchscreen polling completely so pocket touches never interrupt playback.
+- **Pocket Mode (`BOOT` Short Press / GPIO 0):**
+  - Single-press the onboard `BOOT` button at any time to lock the player into **Pocket Mode**: puts the ILI9341 LCD driver IC to sleep (`0x10`), turns off the backlight (`0%`), and disables touchscreen polling completely so pocket touches never interrupt playback.
   - Bluetooth AVRCP headphone/speaker controls continue working silently while locked.
-  - Press `BOOT` again to wake the display and unlock touch.
+  - Single-press `BOOT` again to wake the display and unlock touch.
+- **Low-Power Charging Mode (`BOOT` 3-Second Hold when idle):**
+  - While playback is stopped or paused, hold the onboard `BOOT` button for **3 seconds** to enter dedicated **Charging Mode**: completely shuts down the Bluetooth radio (`a2dp.end(true)`), unmounts the MicroSD card, disables touch polling, and underclocks the ESP32 CPU to **80 MHz** so more TP4054 charge current flows directly into the battery.
+  - Keeps the display softly lit (40%) on a black background with `/data/splash.bmp`, a large centered animated battery charging bar, live battery `%`, and the onboard RGB breathing charging LED.
+  - Hold `BOOT` for **3 seconds** again to cleanly reboot back into Winamp.
 - **Two-Stage Automatic Display Power Saving:**
   - **Active:** Backlight at **75%** duty cycle (5 kHz LEDC hardware PWM).
   - **30s Idle:** Dims to **40%** brightness.
@@ -189,7 +193,7 @@ See [`SCHEMATICS.md`](SCHEMATICS.md) for detailed wiring diagrams, battery power
 - **Footer:**
   - **Center Battery Gauge:** Tap while charging to peek live `%` for 5 seconds (keeping the charging animation running); tap while on battery to force a fresh ADC reading.
   - **Right Volume Readout (`xx%`):** Tap to open the interactive Volume Overlay (`[-]`, drag slider, `[+]`, `[X]`; auto-closes after 5 seconds).
-- **Pocket Mode:** Press the physical **`BOOT`** button to lock/sleep the screen and touch; press **`BOOT`** again to unlock.
+- **Pocket Mode / Charging Mode:** Single-press the physical **`BOOT`** button to lock/sleep the screen and touch (press again to unlock); hold **`BOOT`** for **3 seconds** while not playing to enter low-power **Charging Mode** (hold 3s again to exit).
 
 ---
 

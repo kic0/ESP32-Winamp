@@ -68,6 +68,8 @@ unsigned long touch_ignore_until = 0;
 bool is_display_on = true;
 bool is_display_dimmed = false;
 bool is_pocket_mode = false;
+bool is_charging_mode = false;
+volatile bool charging_mode_cooldown_req = false;
 bool ui_dirty = true;
 
 inline void set_backlight_brightness(uint8_t brightness) {
@@ -752,6 +754,9 @@ void ensure_favourites_in_artists();
 int get_active_player_song_index();
 void restore_bg_region(int rx, int ry, int rw, int rh);
 void draw_battery_indicator(bool clear_bg = false, bool anim_only = false);
+void draw_charging_mode_ui(bool full_redraw = false, bool anim_only = false);
+void enter_charging_mode();
+bool display_bmp_image(const char* filepath, int y_override = -1);
 void update_battery_reading(bool force_immediate = false);
 void draw_winamp_footer(bool clear_bg = false, bool vol_only = false);
 void draw_volume_indicator(bool clear_bg = false);
@@ -1633,7 +1638,8 @@ void update_battery_reading(bool force_immediate) {
     bool disp_dimmed     = (!last_disp_dim && is_display_dimmed);
     bool disp_woke_on    = (!last_disp_on && is_display_on);
     bool playback_paused = (last_playing_state && !is_playing);
-    bool load_decreased  = disp_turned_off || disp_dimmed || playback_paused;
+    bool load_decreased  = disp_turned_off || disp_dimmed || playback_paused || charging_mode_cooldown_req;
+    charging_mode_cooldown_req = false;
     last_disp_on = is_display_on;
     last_disp_dim = is_display_dimmed;
     last_playing_state = is_playing;
@@ -1913,6 +1919,102 @@ void draw_battery_indicator(bool clear_bg, bool anim_only) {
     tft.fillRect(bx + 2, by + 2, 10, 4, TFT_BLACK);
     if (fill_w > 0) {
         tft.fillRect(bx + 2, by + 2, fill_w, 4, fill_col);
+    }
+}
+
+// =========================================================================
+// Dedicated Low-Power Charging Mode UI (Centered Larger Gauge + % on Black)
+// =========================================================================
+void draw_charging_mode_ui(bool full_redraw, bool anim_only) {
+    // Centered larger Winamp-style battery icon: 88x40 body + 6x18 terminal nub (94x40 total)
+    const int body_w = 88;
+    const int body_h = 40;
+    const int nub_w  = 6;
+    const int nub_h  = 18;
+    const int bx     = (SCREEN_WIDTH - (body_w + nub_w)) / 2; // 113
+    const int by     = 108;
+    const int inner_x = bx + 6;
+    const int inner_y = by + 6;
+    const int inner_w = body_w - 12; // 76 px
+    const int inner_h = body_h - 12; // 28 px
+
+    if (full_redraw) {
+        // Clear lower half below splash logo cleanly so percentage/status never ghost
+        tft.fillRect(0, 96, SCREEN_WIDTH, SCREEN_HEIGHT - 96, TFT_BLACK);
+
+        uint16_t border_col = 0xBDD7; // Winamp classic silver/gray
+        tft.drawRect(bx, by, body_w, body_h, border_col);
+        tft.drawRect(bx + 1, by + 1, body_w - 2, body_h - 2, border_col);
+        tft.fillRect(bx + 2, by + 2, body_w - 4, body_h - 4, TFT_BLACK);
+        tft.fillRect(bx + body_w, by + (body_h - nub_h) / 2, nub_w, nub_h, border_col);
+
+        // Subtle bottom hint
+        tft.setTextSize(1);
+        tft.setTextColor(0x528A, TFT_BLACK);
+        const char* hint = "Hold BOOT 3s to exit";
+        int hw = tft.textWidth(hint);
+        tft.drawString(hint, (SCREEN_WIDTH - hw) / 2, 222);
+    }
+
+    if (!anim_only) {
+        // Live percentage (large 3x retro font centered below battery icon)
+        tft.fillRect(40, 158, 240, 52, TFT_BLACK);
+
+        char pct_buf[8];
+        int shown_pct = (is_usb_charging && is_usb_full) ? 100 : current_battery_pct;
+        snprintf(pct_buf, sizeof(pct_buf), "%d%%", shown_pct);
+        tft.setTextSize(3);
+        int pw = tft.textWidth(pct_buf);
+        uint16_t pct_col = (is_usb_charging && is_usb_full) ? 0x07E0 : 0x07FF;
+        tft.setTextColor(pct_col, TFT_BLACK);
+        tft.drawString(pct_buf, (SCREEN_WIDTH - pw) / 2, 160);
+
+        // Status subtitle centered below percentage
+        const char* status_str;
+        uint16_t status_col;
+        if (is_usb_charging && is_usb_full) {
+            status_str = "CHARGED - 100% FULL";
+            status_col = 0x07E0; // Neon green
+        } else if (is_usb_charging) {
+            status_str = "CHARGING";
+            status_col = 0xFFE0; // Warm yellow
+        } else {
+            status_str = "PLUG USB TO CHARGE";
+            status_col = WA_TEXT_ORANGE;
+        }
+        tft.setTextSize(1);
+        int sw = tft.textWidth(status_str);
+        tft.setTextColor(status_col, TFT_BLACK);
+        tft.drawString(status_str, (SCREEN_WIDTH - sw) / 2, 196);
+    }
+
+    // Inner animated or proportional gauge bar (76x28 px)
+    int fill_w = 0;
+    uint16_t fill_col = 0x07E0;
+
+    if (is_usb_charging && !is_usb_full) {
+        static const uint8_t anim_widths[7]  = {0, 12, 25, 38, 51, 64, 76};
+        static const uint16_t anim_colors[7] = {
+            TFT_BLACK, 0xF800, 0xF800, // Red
+            0xFFE0, 0xFFE0,            // Yellow
+            0x07E0, 0x07E0             // Green
+        };
+        uint8_t step = bat_charge_anim_step % 7;
+        fill_w = anim_widths[step];
+        fill_col = anim_colors[step];
+    } else if (is_usb_charging && is_usb_full) {
+        fill_w = inner_w;
+        fill_col = 0x07E0;
+    } else {
+        fill_w = (current_battery_pct * inner_w) / 100;
+        fill_col = (current_battery_pct > 50) ? 0x07E0 :
+                   (current_battery_pct > 20) ? 0xFFE0 :
+                                                0xF800;
+    }
+
+    tft.fillRect(inner_x, inner_y, inner_w, inner_h, TFT_BLACK);
+    if (fill_w > 0) {
+        tft.fillRect(inner_x, inner_y, fill_w, inner_h, fill_col);
     }
 }
 
@@ -2758,7 +2860,7 @@ static uint32_t read32_le(File &f) {
     return val;
 }
 
-bool display_bmp_image(const char* filepath) {
+bool display_bmp_image(const char* filepath, int y_override) {
     File f = SD.open(filepath, FILE_READ);
     if (!f) return false;
 
@@ -2823,7 +2925,7 @@ bool display_bmp_image(const char* filepath) {
     int16_t draw_w = (img_w > 320) ? 320 : img_w;
     int16_t draw_h = (img_h > 240) ? 240 : img_h;
     int16_t start_x = (320 - draw_w) / 2;
-    int16_t start_y = (240 - draw_h) / 2;
+    int16_t start_y = (y_override >= 0 && (y_override + draw_h) <= 240) ? (int16_t)y_override : (240 - draw_h) / 2;
     uint16_t src_start_x = (img_w > 320) ? ((img_w - 320) / 2) : 0;
     uint16_t src_start_y = (img_h > 240) ? ((img_h - 240) / 2) : 0;
 
@@ -3665,6 +3767,13 @@ void play_mp3(String filename, unsigned long seek_position) {
 }
 
 void play_song(Song song, unsigned long seek_position) {
+    Serial.printf("[Audio] %s track %d/%d (%s): %s%s\n",
+                  (seek_position > 0) ? "Resuming" : "Playing",
+                  active_song_index + 1,
+                  (int)active_playlist_files.size(),
+                  (song.type == WAV) ? "WAV" : "MP3",
+                  song.path.c_str(),
+                  is_pocket_mode ? " [POCKET]" : "");
     if (song.type == MP3) {
         play_mp3(song.path, seek_position);
     } else if (song.type == WAV) {
@@ -3765,6 +3874,142 @@ void exit_pocket_mode() {
     is_pocket_mode = false;
     wake_display();
     Serial.println("[PocketMode] DISABLED: Display ON & Touch UNLOCKED");
+}
+
+// =========================================================================
+// Low-Power Charging Mode (Hold BOOT 3s while not playing)
+// Disables Bluetooth radio, MicroSD card, touch polling, and underclocks
+// CPU to 80 MHz so TP4054 charge current goes efficiently into the LiPo.
+// Hold BOOT for 3 seconds again to reboot cleanly back into Winamp.
+// =========================================================================
+void enter_charging_mode() {
+    Serial.println("[ChargingMode] Entering low-power Charging Mode (BT OFF, SD OFF, Touch OFF, CPU 80 MHz)...");
+    is_charging_mode = true;
+    is_pocket_mode = false;
+    is_vol_overlay_open = false;
+
+    // 1. Ensure playback is stopped
+    stop_playback();
+
+    // 2. Wake display at power-saving 40% brightness and render splash.bmp on black before unmounting SD
+    if (!is_display_on) {
+        tft.writecommand(0x11); // Sleep Out
+        delay(120);
+        tft.writecommand(0x29); // Display On
+        is_display_on = true;
+    }
+    is_display_dimmed = true;
+    set_backlight_brightness(BRIGHTNESS_DIM);
+    tft.fillScreen(TFT_BLACK);
+
+    const char* splash_candidates[] = {"/data/splash.bmp", "/data/boot.bmp"};
+    for (int i = 0; i < 2; i++) {
+        if (SD.exists(splash_candidates[i])) {
+            if (display_bmp_image(splash_candidates[i], 20)) {
+                break;
+            }
+        }
+    }
+
+    // 3. Unmount MicroSD card & power down VSPI bus
+    SD.end();
+    SPI.end();
+    Serial.println("[ChargingMode] MicroSD unmounted.");
+
+    // 4. Shut down Bluetooth stack & release BT controller hardware completely
+    if (is_scanning) {
+        esp_bt_gap_cancel_discovery();
+        is_scanning = false;
+        delay(100);
+    }
+    is_bt_connected = false;
+    is_connecting = false;
+    pending_connect = false;
+    a2dp.end(true);
+    Serial.println("[ChargingMode] Bluetooth radio disabled.");
+
+    // 5. Underclock CPU from 240 MHz -> 80 MHz (LEDC APB clock stays 80 MHz -> PWM unchanged)
+    setCpuFrequencyMhz(80);
+    Serial.printf("[ChargingMode] CPU underclocked to %u MHz | Free heap: %u bytes\n",
+                  getCpuFrequencyMhz(), ESP.getFreeHeap());
+
+    // Trigger load-decrease rebound cooldown so the ~110mA load drop doesn't fake USB plug-in
+    charging_mode_cooldown_req = true;
+
+    // Draw initial centered charging gauge + live percentage
+    draw_charging_mode_ui(true, false);
+
+    // Wait for the user to release BOOT from the entry 3-second hold
+    while (digitalRead(BTN_BOOT) == LOW) {
+        update_charging_led();
+        delay(25);
+    }
+
+    unsigned long last_bat_ms = millis();
+    unsigned long last_anim_ms = millis();
+    unsigned long last_log_ms = millis();
+    unsigned long exit_hold_start = 0;
+
+    // Self-contained minimal Charging Mode loop (screen ON, touch OFF, BT OFF, SD OFF)
+    for (;;) {
+        unsigned long now = millis();
+
+        // 1. Update battery voltage & UI every 1 second
+        if (now - last_bat_ms >= 1000) {
+            last_bat_ms = now;
+            int old_pct = current_battery_pct;
+            bool old_chg = is_usb_charging;
+            bool old_full = is_usb_full;
+            update_battery_reading();
+            if (is_usb_charging != old_chg || is_usb_full != old_full || current_battery_pct != old_pct) {
+                draw_charging_mode_ui(false, false);
+            }
+        }
+
+        // 2. Smooth Red -> Yellow -> Green bar animation every 350ms while actively charging
+        if (is_usb_charging && !is_usb_full && (now - last_anim_ms >= 350)) {
+            last_anim_ms = now;
+            bat_charge_anim_step = (bat_charge_anim_step + 1) % 7;
+            draw_charging_mode_ui(false, true);
+        }
+
+        // 3. Onboard RGB Charging Glow LED (Red -> Orange -> Yellow -> Green breathing, steady green when full)
+        update_charging_led();
+
+        // 4. Periodic 3-second serial status log
+        if (now - last_log_ms >= 3000) {
+            last_log_ms = now;
+            if (is_usb_charging) {
+                Serial.printf("[ChargingMode] Bat(USB): %s %d%% (%dmV) | CPU: %uMHz\n",
+                              is_usb_full ? "FULL" : "CHG",
+                              is_usb_full ? 100 : current_battery_pct,
+                              current_battery_mv, getCpuFrequencyMhz());
+            } else {
+                Serial.printf("[ChargingMode] Bat(ADC): %d%% (%dmV) | Waiting for USB | CPU: %uMHz\n",
+                              current_battery_pct, current_battery_mv, getCpuFrequencyMhz());
+            }
+        }
+
+        // 5. Hold BOOT for 3 seconds to cleanly reboot back into Winamp player
+        if (digitalRead(BTN_BOOT) == LOW) {
+            if (exit_hold_start == 0) {
+                exit_hold_start = now;
+            } else if (now - exit_hold_start >= 3000) {
+                tft.fillRect(0, 218, SCREEN_WIDTH, 20, TFT_BLACK);
+                tft.setTextSize(1);
+                tft.setTextColor(0x07FF, TFT_BLACK);
+                const char* msg = "Rebooting into Winamp...";
+                tft.drawString(msg, (SCREEN_WIDTH - tft.textWidth(msg)) / 2, 222);
+                Serial.println("[ChargingMode] 3s BOOT hold detected -> Rebooting into Winamp...");
+                delay(250);
+                ESP.restart();
+            }
+        } else {
+            exit_hold_start = 0;
+        }
+
+        delay(35);
+    }
 }
 
 // =========================================================================
@@ -3943,17 +4188,41 @@ void loop() {
         close_vol_overlay();
     }
 
-    // --- 2. Onboard BOOT Button (GPIO 0): Toggle Pocket Mode ---
+    // --- 2. Onboard BOOT Button (GPIO 0): Short Press = Pocket Mode | 3s Hold (when idle) = Charging Mode ---
     static bool boot_btn_prev = HIGH;
-    static unsigned long last_boot_press_ms = 0;
+    static unsigned long boot_press_start_ms = 0;
+    static unsigned long last_boot_action_ms = 0;
+    static bool boot_long_handled = false;
     bool boot_btn_curr = digitalRead(BTN_BOOT);
-    if (boot_btn_prev == HIGH && boot_btn_curr == LOW && (millis() - last_boot_press_ms >= 350)) {
-        last_boot_press_ms = millis();
-        if (is_pocket_mode) {
-            exit_pocket_mode();
-        } else {
-            enter_pocket_mode();
+    unsigned long boot_now = millis();
+
+    if (boot_btn_prev == HIGH && boot_btn_curr == LOW) {
+        // Press started
+        boot_press_start_ms = boot_now;
+        boot_long_handled = false;
+    } else if (boot_btn_curr == LOW && !boot_long_handled && boot_press_start_ms > 0) {
+        // Held continuously for 3 seconds -> enter Charging Mode (only when not actively playing)
+        if (boot_now - boot_press_start_ms >= 3000) {
+            boot_long_handled = true;
+            last_boot_action_ms = boot_now;
+            if (!is_playing) {
+                enter_charging_mode();
+            } else {
+                Serial.println("[ChargingMode] Ignored 3s BOOT hold while playing (pause/stop first)");
+            }
         }
+    } else if (boot_btn_prev == LOW && boot_btn_curr == HIGH) {
+        // Released before 3 seconds -> single-click toggles Pocket Mode
+        if (!boot_long_handled && (boot_now - last_boot_action_ms >= 350)) {
+            last_boot_action_ms = boot_now;
+            if (is_pocket_mode) {
+                exit_pocket_mode();
+            } else {
+                enter_pocket_mode();
+            }
+        }
+        boot_press_start_ms = 0;
+        boot_long_handled = false;
     }
     boot_btn_prev = boot_btn_curr;
 
