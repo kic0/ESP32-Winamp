@@ -72,8 +72,8 @@ The ESP32 has two general-purpose hardware SPI controllers (**HSPI / SPI2** and 
 | | `TOUCH_IRQ` | **GPIO 36** | Input | XPT2046 `T_IRQ` (`SENSOR_VP`, input only) |
 | **Battery ADC** | `BATTERY_ADC_PIN` | **GPIO 34** | ADC1_CH6 | Onboard 100 kΩ / 100 kΩ `BAT_ADC` divider (BT-safe) |
 | **BOOT Button** | `BTN_BOOT` | **GPIO 0** | Input Pullup | Pocket Mode toggle & splash early-dismiss |
-| **RGB LED** | `LED_RED` | **GPIO 22** | Output (`HIGH`) | Active-LOW on E32R28T; held `HIGH` (OFF) at boot |
-| | `LED_GREEN` | **GPIO 16** | Output (`HIGH`) | Active-LOW; held `HIGH` (OFF) at boot |
+| **RGB LED** | `LED_RED` | **GPIO 22** | LEDC PWM Ch 1 | Active-LOW on E32R28T; USB charging glow (OFF on battery) |
+| | `LED_GREEN` | **GPIO 16** | LEDC PWM Ch 2 | Active-LOW; USB charging glow / steady green at 100% (OFF on battery) |
 | | `LED_BLUE` | **GPIO 17** | Output (`HIGH`) | Active-LOW; held `HIGH` (OFF) at boot |
 | **Speaker Amp** | `AUDIO_AMP_SHDN_PIN` | **GPIO 4** | Output (`HIGH`) | FM8002E `Audio_ENABLE` shutdown (`HIGH` = `< 1 µA` OFF; also classic CYD `LED_RED`) |
 | | `AUDIO_AMP_PIN` | **GPIO 26** | Output (`LOW`) | FM8002E `Audio_DAC` input grounded |
@@ -134,17 +134,17 @@ The ESP32-32E (E32R28T) routes `BAT+` through an onboard `100 kΩ / 100 kΩ` res
 ### Electrical Characteristics
 - **Why ADC1 (`GPIO 34`)?** `ADC1` remains completely accurate and unaffected while the Bluetooth A2DP radio is active (unlike `ADC2`).
 - **Division Ratio:** 1:2 (`BATTERY_DIVIDER_NUM = 2`, `BATTERY_DIVIDER_DEN = 1`), read using factory eFuse calibration (`analogReadMilliVolts()` with `ADC_11db` attenuation, 16-sample median/trimmed average + EMA smoothing).
-- **Voltage Mapping (1S LiPo Discharge Curve):**
-  - `≥ 4.15V` → `100%` (USB full charge reads `~4.20V–4.22V`)
-  - `3.82V` → `50%`
-  - `3.69V` → `20%` (yellow → red threshold)
+- **Voltage Mapping (1S LiPo Discharge Curve under ~150–250 mA load):**
+  - `≥ 4.08V` → `100%` (USB full-charge CV plateau reads `~4.13V–4.22V`)
+  - `3.78V` → `50%`
+  - `3.62V` → `20%` (yellow → red threshold)
   - `≤ 3.30V` → `0%`
 - **Quiescent Divider Current:** `4.2V / 200 kΩ ≈ 21 µA`.
 
 ### Smart USB Charging Detection (Without a VBUS Pin)
 Because the board has no dedicated VBUS-sense GPIO, the firmware distinguishes USB charging from battery discharge using `BAT_ADC` behavior:
-- **USB Detection:** Enters charging mode on 3 consecutive 1-second samples at `≥ 4195 mV`, a sustained `+40 mV` (3s) upward jump when plugging USB into a low-IR 2000 mAh LiPo (`+100 mV` threshold during the 15-second load-decrease cooldown), or a steady `+16 mV` (8s) EMA climb above the resting floor (catching boards that boot already plugged into USB).
-- **Charging UI & Tap-to-Peek:** Shows **`USB`** with a Red → Yellow → Green animated bar while charging, switching to static full green once `≥ 4170 mV` (100% full under BT load). Tapping the battery icon while charging peeks the live `%` for 5 seconds without interrupting the charging animation.
+- **USB Detection:** Enters charging mode on 3 consecutive 1-second samples at `≥ 4195 mV`, a sustained `+40 mV` (3s) upward jump when plugging USB into a low-IR LiPo (`+100 mV` threshold during the 15-second load-decrease cooldown), or a steady `+16 mV` (8s) EMA climb above the resting floor (catching boards that boot already plugged into USB).
+- **Charging UI & Tap-to-Peek:** Shows **`USB`** with a Red → Yellow → Green animated bar while charging, switching to static full green once `≥ 4170 mV` immediately **or** after holding steady (`±3 mV`) at `≥ 4130 mV` for 5 minutes (TP4054 CV plateau). Tapping the battery icon while charging peeks the live `%` for 5 seconds without interrupting the charging animation.
 - **Unplug & TP4054 Standby Handling:** Once full (`is_usb_full`), tolerates gentle TP4054 standby relaxation down to `4090 mV` without flapping — exiting immediately to battery mode on a sharp 1-second unplug drop (`≥ 25 mV`), backlight **wake-sag** (`≥ 12 mV`), or discharge below `4090 mV` (or `≥ 18 mV` drop below peak while mid-charge).
 
 ---

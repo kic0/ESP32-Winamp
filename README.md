@@ -58,7 +58,8 @@ Combining the classic 1990s desktop audio aesthetic with modern portable embedde
   - Reads the **ESP32-32E (E32R28T)** onboard `100 kΩ / 100 kΩ` `BAT_ADC` voltage divider on **GPIO 34 (`ADC1_CH6`)** using factory eFuse ADC calibration (`analogReadMilliVolts()`).
   - Infers USB charging vs. battery discharge reliably without a dedicated VBUS sense pin using a `+40 mV` (3s) plug-in jump check, `+16 mV` (8s) steady-climb detector, load-decrease rebound cooldown (`+100 mV` override), TP4054 full-charge standby relaxation handling (`4170 mV` full / `4090 mV` floor), and backlight wake-sag verification.
   - Tapping the footer battery icon while charging peeks your live percentage (e.g., `80%`) for 5 seconds without stopping the charging animation; while on battery, it forces an immediate fresh ADC reading.
-- **Quiescent Power Optimizations:** Onboard RGB LED (`GPIO 22 / 16 / 17`) held `HIGH` (OFF), onboard FM8002E speaker amplifier placed into `< 1 µA` hardware shutdown (`GPIO 4` held `HIGH`), and DAC audio input (`GPIO 26`) grounded (`LOW`) on boot. Expect roughly **10–12 hours** of playback on a 2000 mAh 1S LiPo when used primarily in Pocket Mode.
+- **Onboard RGB Charging Glow LED (`GPIO 22` Red / `GPIO 16` Green):** While charging on USB (even in Pocket Mode), gently breathes **Red (`<35%`) → Orange (`35–64%`) → Yellow (`65–89%`) → Green (`≥90%`)**, switches to **steady green** at 100% full, and turns completely **OFF** on battery power for zero drain.
+- **Quiescent Power Optimizations:** Onboard RGB LED stays OFF on battery (`GPIO 22 / 16 / 17`), onboard FM8002E speaker amplifier is placed into `< 1 µA` hardware shutdown (`GPIO 4` held `HIGH`), and DAC audio input (`GPIO 26`) is grounded (`LOW`) on boot. Expect roughly **10–12 hours** on a 2000 mAh LiPo (**15–18 hours** on 3000 mAh) when used primarily in Pocket Mode.
 
 ---
 

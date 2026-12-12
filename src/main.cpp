@@ -50,10 +50,12 @@ int last_drawn_seeker_x = -1;
 #define SCREEN_WIDTH  320
 #define SCREEN_HEIGHT 240
 
-// Backlight PWM configuration (LEDC Channel 0, 5kHz, 8-bit resolution)
-#define LCD_BL_PWM_CHANNEL  0
-#define LCD_BL_PWM_FREQ     5000
-#define LCD_BL_PWM_RES      8
+// Backlight & Onboard RGB Charging LED PWM configuration (5kHz, 8-bit resolution)
+#define LCD_BL_PWM_CHANNEL    0
+#define LED_RED_PWM_CHANNEL   1
+#define LED_GREEN_PWM_CHANNEL 2
+#define LCD_BL_PWM_FREQ       5000
+#define LCD_BL_PWM_RES        8
 
 #define BRIGHTNESS_FULL     192  // 75% duty cycle (192 / 255)
 #define BRIGHTNESS_DIM      102  // 40% duty cycle (102 / 255 - power-saving)
@@ -70,6 +72,20 @@ bool ui_dirty = true;
 
 inline void set_backlight_brightness(uint8_t brightness) {
     ledcWrite(LCD_BL_PWM_CHANNEL, brightness);
+}
+
+// Active-LOW onboard RGB LED helper (0 = OFF, 255 = full brightness)
+inline void set_charging_led(uint8_t r, uint8_t g) {
+    static uint8_t last_r = 255;
+    static uint8_t last_g = 255;
+    if (r != last_r) {
+        ledcWrite(LED_RED_PWM_CHANNEL, 255 - r);
+        last_r = r;
+    }
+    if (g != last_g) {
+        ledcWrite(LED_GREEN_PWM_CHANNEL, 255 - g);
+        last_g = g;
+    }
 }
 
 TFT_eSPI tft = TFT_eSPI();
@@ -160,6 +176,7 @@ volatile bool is_connecting = false;
 volatile bool pending_connect = false;
 volatile bool pending_bt_disconnect = false;
 volatile esp_a2d_audio_state_t current_audio_stream_state = ESP_A2D_AUDIO_STATE_STOPPED;
+unsigned long last_a2dp_start_req_ms = 0;
 unsigned long last_bt_scan_time = 0;
 unsigned long bt_connected_timestamp = 0;
 String pending_connect_name = "";
@@ -452,6 +469,24 @@ public:
         is_volume_used = true;
         volume_control()->set_volume(volume_value);
         volume_control()->set_enabled(true);
+    }
+
+    // Cleanly start/resume A2DP media stream without colliding CHECK_SRC_RDY + START commands
+    void ensure_media_started() {
+        if (s_media_state == 0) { // APP_AV_MEDIA_STATE_IDLE: let ACK handler issue START and advance s_media_state
+            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+        } else if (s_media_state != 3) { // Avoid interfering with APP_AV_MEDIA_STATE_STOPPING (disconnect)
+            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
+        }
+    }
+
+    // Cleanly suspend A2DP media stream on pause/stop without tearing down the BT connection
+    void suspend_media_stream() {
+        if (s_media_state != 3) { // Never interfere with APP_AV_MEDIA_STATE_STOPPING (disconnect)
+            // Keep s_media_state at STARTED (2) so the 10s heartbeat does not auto-restart while paused
+            s_media_state = 2;
+            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+        }
     }
 
 protected:
@@ -1356,9 +1391,11 @@ void restore_bg_region(int rx, int ry, int rw, int rh) {
 #define USB_PLUG_JUMP_MV         40    // Sustained 3s upward jump when USB plugs into low-IR 2000mAh LiPo
 #define USB_PLUG_BIG_JUMP_MV     100   // Sustained 3s upward jump threshold during load-decrease cooldown
 #define USB_PLUG_CLIMB_MV        16    // Sustained 8s EMA climb above steady-load floor (fast boot-on-USB detect)
-#define USB_FULL_ENTER_MV        4170  // Reached 100% full charge on USB (real peak under BT load) -> static green
-#define USB_FULL_STANDBY_MIN_MV  4090  // TP4054 standby relaxation floor while still on USB (stays FULL above this)
-#define USB_LOAD_COOLDOWN_MS     15000 // Ignore small (<100mV) voltage rebound for 15s after load decreases
+#define USB_FULL_ENTER_MV        4170   // Reached 100% full charge on USB (immediate) -> static green
+#define USB_FULL_PLATEAU_MV      4130   // CV plateau floor (switches to FULL if flat +-3mV for 5 min)
+#define USB_FULL_PLATEAU_MS      300000 // 5 minutes flat at >= 4130mV -> 100% full charge on USB
+#define USB_FULL_STANDBY_MIN_MV  4090   // TP4054 standby relaxation floor while still on USB (stays FULL above this)
+#define USB_LOAD_COOLDOWN_MS     15000  // Ignore small (<100mV) voltage rebound for 15s after load decreases
 
 int current_battery_pct = 100;
 uint16_t current_battery_mv = 0;
@@ -1369,22 +1406,22 @@ uint8_t bat_charge_anim_step = 0;
 unsigned long bat_pct_peek_until = 0;
 
 int mv_to_battery_percentage(uint16_t mv) {
-    if (mv >= 4150) return 100;
+    if (mv >= 4080) return 100;
     if (mv <= 3300) return 0;
 
-    // 1S LiPo discharge curve under ~150-250mA load
+    // 1S LiPo discharge curve calibrated under ~150-250mA ESP32+BT+LCD load on E32R28T
     struct LiPoPoint {
         uint16_t mv;
         uint8_t pct;
     };
 
     static const LiPoPoint curve[] = {
-        {4150, 100},
-        {4050, 90},
-        {3960, 80},
-        {3890, 70},
-        {3830, 60},
-        {3780, 50},
+        {4080, 100},
+        {4010, 90},
+        {3940, 80},
+        {3875, 70},
+        {3820, 60},
+        {3775, 50},
         {3730, 40},
         {3680, 30},
         {3620, 20},
@@ -1430,6 +1467,8 @@ void update_battery_reading(bool force_immediate) {
     static uint16_t baseline_bat_mv = 0;
     static uint16_t min_bat_mv = 0;
     static uint16_t peak_mv_while_charging = 0;
+    static uint16_t full_plateau_ref_mv = 0;
+    static unsigned long full_plateau_start_ms = 0;
     static unsigned long load_cooldown_until_ms = 0;
     static uint8_t high_mv_streak = 0;
     static uint8_t jump_mv_streak = 0;
@@ -1575,6 +1614,18 @@ void update_battery_reading(bool force_immediate) {
                 is_usb_full = true;
                 Serial.printf("[Battery] USB charge complete / 100%% (%dmV) -> static green\n", current_battery_mv);
             }
+        } else if (!is_usb_full && current_battery_mv >= USB_FULL_PLATEAU_MV) {
+            if (mode_changed || full_plateau_start_ms == 0 ||
+                abs((int)current_battery_mv - (int)full_plateau_ref_mv) > 3) {
+                full_plateau_ref_mv = current_battery_mv;
+                full_plateau_start_ms = now;
+            } else if ((now - full_plateau_start_ms) >= USB_FULL_PLATEAU_MS) {
+                is_usb_full = true;
+                Serial.printf("[Battery] USB CV plateau complete / 100%% (%dmV) -> static green\n", current_battery_mv);
+            }
+        } else if (!is_usb_full) {
+            full_plateau_start_ms = 0;
+            full_plateau_ref_mv = 0;
         }
         if (mode_changed) {
             bat_charge_anim_step = 1;
@@ -1585,6 +1636,8 @@ void update_battery_reading(bool force_immediate) {
         is_usb_full = false;
         bat_pct_peek_until = 0;
         peak_mv_while_charging = 0;
+        full_plateau_start_ms = 0;
+        full_plateau_ref_mv = 0;
         if (mode_changed || force_immediate || baseline_bat_mv == 0) {
             baseline_bat_mv = current_battery_mv;
             min_bat_mv = current_battery_mv;
@@ -1612,6 +1665,42 @@ void update_battery_reading(bool force_immediate) {
             last_displayed_battery_mv = current_battery_mv;
         }
     }
+}
+
+void update_charging_led() {
+    if (!is_usb_charging) {
+        // On battery power: keep onboard RGB LED completely OFF (zero drain)
+        set_charging_led(0, 0);
+        return;
+    }
+
+    if (is_usb_full) {
+        // Charged (100%): calm steady green
+        set_charging_led(0, 34);
+        return;
+    }
+
+    // Active USB charging: smooth 2.4s breathing glow colored by charge status
+    // Red (<35%) -> Orange (35-64%) -> Yellow (65-89%) -> Green (>=90%)
+    uint32_t phase = millis() % 2400;
+    uint32_t tri = (phase < 1200) ? phase : (2400 - phase); // 0..1200
+    // Quadratic ease for smooth organic breathing (range ~15%..100%)
+    uint32_t breath_pct = 15 + (85 * tri * tri) / (1200UL * 1200UL);
+
+    uint8_t r_base = 0, g_base = 0;
+    if (current_battery_pct < 35) {
+        r_base = 56; g_base = 0;   // Red
+    } else if (current_battery_pct < 65) {
+        r_base = 56; g_base = 12;  // Warm Orange (green LED is ~3x brighter per mA)
+    } else if (current_battery_pct < 90) {
+        r_base = 50; g_base = 34;  // Yellow
+    } else {
+        r_base = 0;  g_base = 44;  // Breathing Green (nearing 100%)
+    }
+
+    uint8_t r = (uint8_t)((r_base * breath_pct) / 100);
+    uint8_t g = (uint8_t)((g_base * breath_pct) / 100);
+    set_charging_led(r, g);
 }
 
 void draw_battery_indicator(bool clear_bg, bool anim_only) {
@@ -2781,11 +2870,12 @@ void setup() {
     // Reconfigure Task Watchdog Timer to 15s with non-panic warning to prevent resets during SD operations
     esp_task_wdt_init(15, false);
 
-    // 0. Disable Onboard RGB LED to conserve power (Active-LOW: HIGH = OFF)
-    pinMode(LED_RED, OUTPUT);
-    digitalWrite(LED_RED, HIGH);
-    pinMode(LED_GREEN, OUTPUT);
-    digitalWrite(LED_GREEN, HIGH);
+    // 0. Initialize Onboard RGB LED (Active-LOW: duty 255 = OFF; Red/Green PWM used for USB charging glow)
+    ledcSetup(LED_RED_PWM_CHANNEL, LCD_BL_PWM_FREQ, LCD_BL_PWM_RES);
+    ledcAttachPin(LED_RED, LED_RED_PWM_CHANNEL);
+    ledcSetup(LED_GREEN_PWM_CHANNEL, LCD_BL_PWM_FREQ, LCD_BL_PWM_RES);
+    ledcAttachPin(LED_GREEN, LED_GREEN_PWM_CHANNEL);
+    set_charging_led(0, 0);
     pinMode(LED_BLUE, OUTPUT);
     digitalWrite(LED_BLUE, HIGH);
 
@@ -2802,6 +2892,7 @@ void setup() {
     pinMode(BATTERY_ADC_PIN, INPUT);
     analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
     update_battery_reading(true);
+    update_charging_led();
     Serial.printf("[Battery] Hardware ADC (GPIO %d): %d%% (%dmV)\n",
                   BATTERY_ADC_PIN, current_battery_pct, current_battery_mv);
 
@@ -3226,6 +3317,12 @@ void stop_playback() {
         reset_pcm_buffer();
         xSemaphoreGive(audio_mutex);
 
+        // Cleanly suspend A2DP stream on pause/stop so the speaker resets its buffer instead of starving
+        if (is_bt_connected && current_audio_stream_state == ESP_A2D_AUDIO_STATE_STARTED) {
+            Serial.println("[A2DP] Suspending audio stream (paused/stopped)");
+            a2dp.suspend_media_stream();
+        }
+
         if (paused_song_position == 0) {
             song_elapsed_seconds = 0;
             last_drawn_elapsed_seconds = 0xFFFFFFFF;
@@ -3319,11 +3416,14 @@ void play_file(String filename, unsigned long seek_position) {
     }
 
     xSemaphoreTake(audio_mutex, portMAX_DELAY);
-    esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
-    esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
     a2dp.set_data_callback_in_frames(get_data_frames);
     is_decoder_active = true;
     xSemaphoreGive(audio_mutex);
+
+    if (is_bt_connected && current_audio_stream_state != ESP_A2D_AUDIO_STATE_STARTED) {
+        last_a2dp_start_req_ms = millis();
+        a2dp.ensure_media_started();
+    }
 
     uint32_t approx_elapsed = (seek_position > 0 && current_file_size > 0) ? (seek_position * 180 / current_file_size) : 0;
     song_start_millis = millis() - (approx_elapsed * 1000);
@@ -3364,10 +3464,13 @@ void play_wav(String filename, unsigned long seek_position) {
     diag_channels = header.num_channels;
 
     xSemaphoreTake(audio_mutex, portMAX_DELAY);
-    esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
-    esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
     a2dp.set_data_callback_in_frames(get_wav_data_frames);
     xSemaphoreGive(audio_mutex);
+
+    if (is_bt_connected && current_audio_stream_state != ESP_A2D_AUDIO_STATE_STARTED) {
+        last_a2dp_start_req_ms = millis();
+        a2dp.ensure_media_started();
+    }
 
     uint32_t approx_elapsed = (seek_position > 0 && current_file_size > 0) ? (seek_position * 180 / current_file_size) : 0;
     song_start_millis = millis() - (approx_elapsed * 1000);
@@ -3392,7 +3495,7 @@ void play_song(Song song, unsigned long seek_position) {
 }
 
 void trigger_bt_discovery() {
-    if (!is_scanning && !is_connecting) {
+    if (!is_scanning && !is_connecting && !is_bt_connected) {
         Serial.println("Starting BT device discovery immediately...");
         reset_bt_discovery_list();
         esp_bt_inq_mode_t mode = ESP_BT_INQ_MODE_GENERAL_INQUIRY;
@@ -3463,7 +3566,8 @@ void handle_bt_disconnect() {
     apply_volume(current_volume, false);
     current_audio_stream_state = ESP_A2D_AUDIO_STATE_STOPPED;
 
-    // 4. Set state to BT_DISCOVERY and reset discovery list
+    // 4. Restore BT discoverability & return to BT_DISCOVERY
+    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
     currentState = BT_DISCOVERY;
     reset_bt_discovery_list();
     ui_dirty = true;
@@ -3490,13 +3594,15 @@ void exit_pocket_mode() {
 // Main Loop
 // =========================================================================
 void loop() {
-    // Ensure BT advertisement as 'espWINAMP' remains active even after ESP32-A2DP internal timers
+    // Ensure BT advertisement as 'espWINAMP' remains active while disconnected
     static bool scan_mode_ensured = false;
     if (!scan_mode_ensured && millis() > 12000) {
         scan_mode_ensured = true;
-        esp_bt_gap_set_device_name("espWINAMP");
-        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-        Serial.println("[BT] Advertising ensured: Discoverable as 'espWINAMP'");
+        if (!is_bt_connected) {
+            esp_bt_gap_set_device_name("espWINAMP");
+            esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+            Serial.println("[BT] Advertising ensured: Discoverable as 'espWINAMP'");
+        }
     }
 
     // Handle asynchronous BT disconnect: wake display, return to discovery, and trigger inquiry immediately
@@ -3733,6 +3839,9 @@ void loop() {
         draw_battery_indicator(false, true);
     }
 
+    // --- 3.3 Onboard RGB Charging Glow LED (works even when display is off in Pocket Mode) ---
+    update_charging_led();
+
     // --- 4. Smooth Marquee Animation for List Screens (Zero Full-Screen Redraws) ---
     static unsigned long last_list_marquee_tick = 0;
     if (currentState != PLAYER && is_display_on && (millis() - last_list_marquee_tick >= 35)) {
@@ -3789,8 +3898,9 @@ void loop() {
                     bt_connected_timestamp = 0;
                     is_connecting = false;
                     pending_connect = false;
+                    esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
                     apply_volume(current_volume, true);
-                    Serial.println("[BT] Services ready. Navigating directly to UI.");
+                    Serial.println("[BT] Services ready (discoverability disabled while connected). Navigating directly to UI.");
                     currentState = (paused_song_index != -1) ? PLAYER : ARTIST_SELECTION;
                     ui_dirty = true;
                 }
@@ -4524,15 +4634,15 @@ void handle_audio_playback() {
         return;
     }
 
-    // Ensure A2DP audio stream is actually streaming when playing (recovers from zombie connection)
-    static unsigned long last_stream_check_ms = 0;
+    // Ensure A2DP audio stream is actually streaming when playing (recovers if suspended/idle)
     if (current_audio_stream_state != ESP_A2D_AUDIO_STATE_STARTED) {
-        if (millis() - last_stream_check_ms >= 1000) {
-            last_stream_check_ms = millis();
+        if (millis() - last_a2dp_start_req_ms >= 1500) {
+            last_a2dp_start_req_ms = millis();
             Serial.printf("[A2DP] Stream idle while playing (state=%d). Requesting media start...\n", current_audio_stream_state);
-            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
-            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
+            a2dp.ensure_media_started();
         }
+    } else {
+        last_a2dp_start_req_ms = millis();
     }
 
     if (!song_finished) {
@@ -4576,6 +4686,11 @@ void bt_connection_state_cb(esp_a2d_connection_state_t state, void* ptr) {
         is_bt_connected = true;
         is_connecting = false;
         pending_connect = false;
+        if (is_scanning) {
+            esp_bt_gap_cancel_discovery();
+            is_scanning = false;
+        }
+        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
 
         esp_bd_addr_t *last_peer = a2dp.get_last_peer_address();
         if (last_peer != nullptr) {
