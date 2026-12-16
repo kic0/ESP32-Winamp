@@ -62,10 +62,10 @@ Combining the classic 1990s desktop audio aesthetic with modern portable embedde
   - **60s Idle:** Issues ILI9341 Sleep In (`0x10`) and turns backlight completely off (**0%**) while audio continues uninterrupted. Tap anywhere to wake cleanly without activating underlying buttons.
 - **Hardware Battery ADC & Smart USB Charging Detection:**
   - Reads the **ESP32-32E (E32R28T)** onboard `100 kΩ / 100 kΩ` `BAT_ADC` voltage divider on **GPIO 34 (`ADC1_CH6`)** using factory eFuse ADC calibration (`analogReadMilliVolts()`).
-  - Infers USB charging vs. battery discharge reliably without a dedicated VBUS sense pin: `+40 mV` (3s) plug-in jump & `+16 mV` (8s) climb in normal mode, accelerated to 500 ms polling (`+22 mV` jump / `+4 mV` raw climb / 2.5s settle with `+25 mV` instant override) in quiet Charging Mode, plus load-decrease rebound cooldown, TP4054 CV-plateau full detection (`≥ 4170 mV` or `±3 mV` at `≥ 4130 mV` for 5 min), standby floor (`4090 mV`), and backlight wake-sag verification.
-  - Applies `-75 mV` charging overpotential compensation while actively charging and caps displayed `%` at **`99%`** until full-charge termination completes (snapping cleanly to `100%` + steady green).
+  - Infers USB charging vs. battery discharge reliably without a dedicated VBUS sense pin using unified 1-second detection across both Normal Mode and Charging Mode: `+40 mV` (3s) plug-in jump, `+16 mV` (8s) EMA climb, 15-second load-decrease rebound cooldown (broken immediately by a sharp `≥ 35 mV` single-sample USB plug-in jump), TP4054 CV-plateau full detection (`≥ 4195 mV` or `±3 mV` at `≥ 4180 mV` for 5 min), standby floor (`4090 mV`), and backlight wake-sag verification.
+  - Applies `-105 mV` charging overpotential compensation while actively charging and caps displayed `%` at **`99%`** until full-charge termination completes (snapping cleanly to `100%` + steady green).
   - Tapping the footer battery icon while charging peeks your live percentage (e.g., `80%`) for 5 seconds without stopping the charging animation; while on battery, it forces an immediate fresh ADC reading.
-- **Onboard RGB Charging Glow LED (`GPIO 22` Red / `GPIO 16` Green):** While charging on USB (even in Pocket Mode), gently breathes **Red (`<35%`) → Orange (`35–64%`) → Yellow (`65–89%`) → Green (`≥90%`)**, switches to **steady green** at 100% full, and turns completely **OFF** on battery power for zero drain.
+- **Onboard RGB Charging Glow LED (`GPIO 22` Red / `GPIO 16` Green):** While charging on USB (even in Pocket Mode or Charging Mode with screen off), gently breathes **Red (`<25%`) → Orange (`25–49%`) → Yellow (`50–74%`) → Green (`75–99%`)**, switches to **steady green** at 100% full, and turns completely **OFF** on battery power for zero drain.
 - **Quiescent Power Optimizations:** Onboard RGB LED stays OFF on battery (`GPIO 22 / 16 / 17`), onboard FM8002E speaker amplifier is placed into `< 1 µA` hardware shutdown (`GPIO 4` held `HIGH`), and DAC audio input (`GPIO 26`) is grounded (`LOW`) on boot. Expect roughly **10–12 hours** on a 2000 mAh LiPo (**15–18 hours** on 3000 mAh) when used primarily in Pocket Mode.
 
 ---
@@ -268,13 +268,3 @@ pio device monitor -b 115200
 ## License
 
 This project is open-source software licensed under the MIT License. Winamp skin graphics are based on the classic Winamp 2.x skin by Nullsoft.
-
-## Donations
-
-XMR: 46hHveE5bAQHv6AE9bbYSJMsJupA2je1BFBUYLmMp899i2yMC8MEn35QiUEZiS2Scd5QGKFrcDk5yZCxL91Rtm9FAz44MMA
-
-BTC: bc1qu8ykfkqp3t8l7k37fanznh8wj5wuewdmvwfrs2
-
-## Disclaimer
-
-This software was developed with the help of AI LLM models, no warranty or support is to be expected.
