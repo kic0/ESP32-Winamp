@@ -1635,8 +1635,8 @@ void restore_bg_region(int rx, int ry, int rw, int rh) {
 #define BATTERY_DIVIDER_NUM      2
 #define BATTERY_DIVIDER_DEN      1
 #define USB_HIGH_ENTER_MV        4195  // Above this (sustained), TP4054 is holding BAT+ on USB (100% full)
-#define USB_UNPLUG_DROP_MV       25    // Immediate downward step when USB is disconnected
-#define USB_UNPLUG_PEAK_MV       18    // Sustained drop below charging peak when < 4180mV
+#define USB_UNPLUG_DROP_MV       35    // Sustained 2s drop below charging EMA when USB is disconnected (25mV when FULL)
+#define USB_UNPLUG_PEAK_MV       55    // Sustained 3s drop below charging EMA peak (tolerates TP4054 thermal foldback)
 #define USB_PLUG_JUMP_MV         40    // Sustained 3s upward jump when USB plugs into low-IR 1S LiPo
 #define USB_PLUG_BIG_JUMP_MV     100   // Sustained 3s upward jump threshold during load-decrease cooldown
 #define USB_PLUG_CLIMB_MV        16    // Sustained 8s EMA climb above steady-load floor (fast boot-on-USB detect)
@@ -1645,11 +1645,8 @@ void restore_bg_region(int rx, int ry, int rw, int rh) {
 #define USB_FULL_PLATEAU_MS      300000 // 5 minutes flat at >= 4180mV -> 100% full charge on USB
 #define USB_FULL_STANDBY_MIN_MV  4090   // TP4054 standby relaxation floor while still on USB (stays FULL above this)
 #define USB_LOAD_COOLDOWN_MS     15000  // Ignore small (<100mV) voltage rebound for 15s after load decreases
-#define USB_CHARGE_OFFSET_MV     75     // TP4054 charging overpotential vs under-load discharge curve (~75mV)
-#define USB_CHG_MODE_COOLDOWN_MS 2500   // Short 2.5s settle on Charging Mode entry (constant 80MHz load, BT/SD off)
-#define USB_CHG_MODE_JUMP_MV     22     // Fast USB plug-in jump threshold in quiet Charging Mode (2 x 500ms = 1.0s)
-#define USB_CHG_MODE_STEP_MV     25     // Single-sample step that breaks Charging Mode entry cooldown immediately
-#define USB_CHG_MODE_CLIMB_MV    4      // Steady raw_mv climb threshold in quiet Charging Mode (6 x 500ms = 3.0s)
+#define USB_PLUG_INSTANT_STEP_MV 35     // Sharp single-sample upward jump (USB plug-in) breaks rebound cooldown early
+#define USB_CHARGE_OFFSET_MV     105    // TP4054 charging overpotential vs under-load discharge curve (~105mV)
 
 int current_battery_pct = 100;
 uint16_t current_battery_mv = 0;
@@ -1727,6 +1724,8 @@ void update_battery_reading(bool force_immediate) {
     static uint8_t high_mv_streak = 0;
     static uint8_t jump_mv_streak = 0;
     static uint8_t climb_mv_streak = 0;
+    static uint8_t unplug_drop_streak = 0;
+    static uint8_t unplug_peak_streak = 0;
     static bool last_disp_on = true;
     static bool last_disp_dim = false;
     static bool last_playing_state = false;
@@ -1751,21 +1750,20 @@ void update_battery_reading(bool force_immediate) {
     last_playing_state = is_playing;
 
     if (load_decreased) {
-        unsigned long cooldown_ms = is_charging_mode ? USB_CHG_MODE_COOLDOWN_MS : USB_LOAD_COOLDOWN_MS;
-        load_cooldown_until_ms = now + cooldown_ms;
+        load_cooldown_until_ms = now + USB_LOAD_COOLDOWN_MS;
         jump_mv_streak = 0;
         climb_mv_streak = 0;
-        if (!is_usb_charging && (baseline_bat_mv == 0 || (is_charging_mode && chg_mode_req))) {
+        if (!is_usb_charging && (baseline_bat_mv == 0 || chg_mode_req)) {
             baseline_bat_mv = raw_mv;
             min_bat_mv = raw_mv;
         }
     }
 
     bool in_cooldown = (now < load_cooldown_until_ms);
-    // In quiet Charging Mode, a sharp single-sample upward step (>=25mV) can only come from USB plug-in;
-    // break the short entry cooldown immediately so we never swallow a plug-in jump into baseline_bat_mv.
-    if (in_cooldown && is_charging_mode && !is_usb_charging && !chg_mode_req &&
-        prev_raw_mv > 0 && ((int)raw_mv - (int)prev_raw_mv) >= USB_CHG_MODE_STEP_MV) {
+    // A sharp single-sample upward step (>=35mV in 1s) cannot come from gradual LiPo rebound;
+    // break cooldown immediately so plugging in USB right after stopping playback or entering Charging Mode is caught.
+    if (in_cooldown && !is_usb_charging && !load_decreased &&
+        prev_raw_mv > 0 && ((int)raw_mv - (int)prev_raw_mv) >= USB_PLUG_INSTANT_STEP_MV) {
         load_cooldown_until_ms = 0;
         in_cooldown = false;
     }
@@ -1775,6 +1773,8 @@ void update_battery_reading(bool force_immediate) {
         high_mv_streak = 0;
         jump_mv_streak = 0;
         climb_mv_streak = 0;
+        unplug_drop_streak = 0;
+        unplug_peak_streak = 0;
         if (raw_mv >= USB_HIGH_ENTER_MV) {
             is_usb_charging = true;
             is_usb_full = true;
@@ -1786,34 +1786,47 @@ void update_battery_reading(bool force_immediate) {
             min_bat_mv = raw_mv;
         }
     } else if (is_usb_charging) {
-        // Already in USB mode: detect USB unplug while riding smoothly over TP4054 standby relaxation
-        bool sharp_drop = (prev_raw_mv > 0 && ((int)prev_raw_mv - (int)raw_mv) >= USB_UNPLUG_DROP_MV);
-        // If waking the screen causes an instant >= 12mV sag, Q3 is ON (battery powering backlight -> NOT on USB!)
-        bool wake_sag = (disp_woke_on && prev_raw_mv > 0 && ((int)prev_raw_mv - (int)raw_mv) >= 12);
+        // Already in USB mode: detect true USB unplug using smoothed EMA (immune to 1-sample upward ADC spikes
+        // and gradual ~20-35mV TP4054 thermal-regulation foldback).
+        int drop_below_ema = (ema_mv > 0) ? ((int)ema_mv - (int)raw_mv) : 0;
+        int drop_thresh = is_usb_full ? 25 : USB_UNPLUG_DROP_MV;
+        if (drop_below_ema >= drop_thresh) {
+            unplug_drop_streak++;
+        } else {
+            unplug_drop_streak = 0;
+        }
+        bool sharp_drop = (unplug_drop_streak >= 2);
+
+        // If waking the screen causes an instant >= 15mV sag below EMA, Q3 is ON (battery powering backlight -> NOT on USB!)
+        bool wake_sag = (disp_woke_on && drop_below_ema >= 15);
 
         if (is_usb_full) {
+            unplug_peak_streak = 0;
             // Once full, TP4054 shuts off its charger FET and lets BAT+ relax gently down to ~4100mV.
-            // Stay calmly in USB FULL unless unplugged (sharp drop, wake sag, or discharge below 4090mV).
+            // Stay calmly in USB FULL unless unplugged (sustained drop below EMA, wake sag, or discharge below 4090mV).
             if (sharp_drop || wake_sag || raw_mv < USB_FULL_STANDBY_MIN_MV) {
                 is_usb_charging = false;
                 is_usb_full = false;
             }
         } else if (raw_mv < USB_FULL_ENTER_MV) {
-            bool dropped_from_peak = (peak_mv_while_charging > 0 && ((int)peak_mv_while_charging - (int)raw_mv) >= USB_UNPLUG_PEAK_MV);
+            if (peak_mv_while_charging > 0 && ((int)peak_mv_while_charging - (int)raw_mv) >= USB_UNPLUG_PEAK_MV) {
+                unplug_peak_streak++;
+            } else {
+                unplug_peak_streak = 0;
+            }
+            bool dropped_from_peak = (unplug_peak_streak >= 3);
             if (sharp_drop || dropped_from_peak || wake_sag) {
                 is_usb_charging = false;
                 is_usb_full = false;
             }
+        } else {
+            unplug_peak_streak = 0;
         }
     } else {
-        // Currently on battery power: detect USB plug-in cleanly for low-IR 1S LiPos
-        const uint16_t high_enter_mv = is_charging_mode ? USB_FULL_ENTER_MV : USB_HIGH_ENTER_MV;
-        const int jump_thresh_mv     = is_charging_mode ? USB_CHG_MODE_JUMP_MV : USB_PLUG_JUMP_MV;
-        const uint8_t jump_req       = is_charging_mode ? 2 : 3;
-        const int climb_thresh_mv    = is_charging_mode ? USB_CHG_MODE_CLIMB_MV : USB_PLUG_CLIMB_MV;
-        const uint8_t climb_req      = is_charging_mode ? 6 : 8;
-
-        if (raw_mv >= high_enter_mv) {
+        unplug_drop_streak = 0;
+        unplug_peak_streak = 0;
+        // Currently on battery power: unified USB plug-in detection for both Normal Mode and Charging Mode
+        if (raw_mv >= USB_HIGH_ENTER_MV) {
             high_mv_streak++;
             if (high_mv_streak >= 3) {
                 is_usb_charging = true;
@@ -1822,17 +1835,17 @@ void update_battery_reading(bool force_immediate) {
             high_mv_streak = 0;
             if (baseline_bat_mv > 0) {
                 int delta_mv = (int)raw_mv - (int)baseline_bat_mv;
-                int required_jump = in_cooldown ? USB_PLUG_BIG_JUMP_MV : jump_thresh_mv;
+                int required_jump = in_cooldown ? USB_PLUG_BIG_JUMP_MV : USB_PLUG_JUMP_MV;
 
                 if (delta_mv >= required_jump) {
                     jump_mv_streak++;
-                    if (jump_mv_streak >= jump_req) {
+                    if (jump_mv_streak >= 3) {
                         is_usb_charging = true;
                     }
                 } else {
                     jump_mv_streak = 0;
                     if (in_cooldown) {
-                        // Track small LiPo rebound immediately during load-decrease cooldown
+                        // Track gradual LiPo rebound immediately during 15s load-decrease cooldown
                         baseline_bat_mv = raw_mv;
                     } else if (raw_mv < baseline_bat_mv) {
                         // Follow downward discharge smoothly, but do NOT chase slow upward charging!
@@ -1846,10 +1859,9 @@ void update_battery_reading(bool force_immediate) {
 
             // Steady-load upward climb check (catches ultra-low-IR cells & boot-already-on-USB charging)
             if (!is_usb_charging && !in_cooldown && ema_mv > 0 && min_bat_mv > 0) {
-                int climb_ref_mv = is_charging_mode ? (int)raw_mv : (int)ema_mv;
-                if ((climb_ref_mv - (int)min_bat_mv) >= climb_thresh_mv) {
+                if (((int)ema_mv - (int)min_bat_mv) >= USB_PLUG_CLIMB_MV) {
                     climb_mv_streak++;
-                    if (climb_mv_streak >= climb_req) {
+                    if (climb_mv_streak >= 8) {
                         is_usb_charging = true;
                     }
                 } else {
@@ -1911,16 +1923,15 @@ void update_battery_reading(bool force_immediate) {
         peak_mv_while_charging = 0;
         full_plateau_start_ms = 0;
         full_plateau_ref_mv = 0;
-        uint16_t floor_sample_mv = is_charging_mode ? raw_mv : current_battery_mv;
         if (mode_changed || force_immediate || baseline_bat_mv == 0) {
             baseline_bat_mv = current_battery_mv;
-            min_bat_mv = floor_sample_mv;
+            min_bat_mv = current_battery_mv;
         } else if (in_cooldown && jump_mv_streak == 0) {
             // Re-anchor floor to the post-rebound resting voltage during load-decrease cooldown
-            min_bat_mv = floor_sample_mv;
-        } else if (min_bat_mv == 0 || floor_sample_mv < min_bat_mv) {
+            min_bat_mv = current_battery_mv;
+        } else if (min_bat_mv == 0 || current_battery_mv < min_bat_mv) {
             // Under steady load, voltage floor only moves downward (never chases USB charging upward)
-            min_bat_mv = floor_sample_mv;
+            min_bat_mv = current_battery_mv;
         }
         if (mode_changed) {
             Serial.printf("[Battery] Switched to battery power (%dmV)\n", current_battery_mv);
@@ -1978,21 +1989,21 @@ void update_charging_led() {
     }
 
     // Active USB charging: smooth 2.4s breathing glow colored by charge status
-    // Red (<35%) -> Orange (35-64%) -> Yellow (65-89%) -> Green (>=90%)
+    // Red (<25%) -> Orange (25-49%) -> Yellow (50-74%) -> Green (75-99%) -> Steady Green (100%)
     uint32_t phase = millis() % 2400;
     uint32_t tri = (phase < 1200) ? phase : (2400 - phase); // 0..1200
     // Quadratic ease for smooth organic breathing (range ~15%..100%)
     uint32_t breath_pct = 15 + (85 * tri * tri) / (1200UL * 1200UL);
 
     uint8_t r_base = 0, g_base = 0;
-    if (current_battery_pct < 35) {
-        r_base = 56; g_base = 0;   // Red
-    } else if (current_battery_pct < 65) {
-        r_base = 56; g_base = 12;  // Warm Orange (green LED is ~3x brighter per mA)
-    } else if (current_battery_pct < 90) {
-        r_base = 50; g_base = 34;  // Yellow
+    if (current_battery_pct < 25) {
+        r_base = 56; g_base = 0;   // Red (0-24%)
+    } else if (current_battery_pct < 50) {
+        r_base = 56; g_base = 12;  // Warm Orange (25-49%; green LED is ~3x brighter per mA)
+    } else if (current_battery_pct < 75) {
+        r_base = 50; g_base = 34;  // Yellow (50-74%)
     } else {
-        r_base = 0;  g_base = 44;  // Breathing Green (nearing 100%)
+        r_base = 0;  g_base = 44;  // Breathing Green (75-99%)
     }
 
     uint8_t r = (uint8_t)((r_base * breath_pct) / 100);
@@ -4242,7 +4253,7 @@ void enter_charging_mode() {
         delay(25);
     }
 
-    unsigned long last_bat_ms = millis() - 500;
+    unsigned long last_bat_ms = millis() - 1000;
     unsigned long last_anim_ms = millis();
     unsigned long last_log_ms = millis();
     unsigned long boot_press_start = 0;
@@ -4251,8 +4262,8 @@ void enter_charging_mode() {
     for (;;) {
         unsigned long now = millis();
 
-        // 1. Update battery voltage & UI every 500ms for snappy USB plug/unplug detection
-        if (now - last_bat_ms >= 500) {
+        // 1. Update battery voltage & UI every 1 second (same unified cadence/logic as Normal Mode)
+        if (now - last_bat_ms >= 1000) {
             last_bat_ms = now;
             int old_pct = current_battery_pct;
             bool old_chg = is_usb_charging;
