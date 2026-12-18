@@ -1643,7 +1643,7 @@ void restore_bg_region(int rx, int ry, int rw, int rh) {
 #define USB_FULL_ENTER_MV        4195   // Reached 100% full charge on USB (~4.20V, immediate) -> static green
 #define USB_FULL_PLATEAU_MV      4180   // CV plateau floor (switches to FULL if flat +-3mV for 5 min)
 #define USB_FULL_PLATEAU_MS      300000 // 5 minutes flat at >= 4180mV -> 100% full charge on USB
-#define USB_FULL_STANDBY_MIN_MV  4090   // TP4054 standby relaxation floor while still on USB (stays FULL above this)
+#define USB_FULL_STANDBY_MIN_MV  4120   // TP4054 standby relaxation floor while still on USB (stays FULL above this)
 #define USB_LOAD_COOLDOWN_MS     15000  // Ignore small (<100mV) voltage rebound for 15s after load decreases
 #define USB_PLUG_INSTANT_STEP_MV 35     // Sharp single-sample upward jump (USB plug-in) breaks rebound cooldown early
 #define USB_CHARGE_OFFSET_MV     105    // TP4054 charging overpotential vs under-load discharge curve (~105mV)
@@ -1775,16 +1775,11 @@ void update_battery_reading(bool force_immediate) {
         climb_mv_streak = 0;
         unplug_drop_streak = 0;
         unplug_peak_streak = 0;
-        if (raw_mv >= USB_HIGH_ENTER_MV) {
-            is_usb_charging = true;
-            is_usb_full = true;
-        } else {
-            // Fresh manual/boot check below 4195mV: start in battery mode
-            is_usb_charging = false;
-            is_usb_full = false;
-            baseline_bat_mv = raw_mv;
-            min_bat_mv = raw_mv;
-        }
+        // Always start in battery mode on manual/boot check; USB must prove itself under load
+        is_usb_charging = false;
+        is_usb_full = false;
+        baseline_bat_mv = raw_mv;
+        min_bat_mv = raw_mv;
     } else if (is_usb_charging) {
         // Already in USB mode: detect true USB unplug using smoothed EMA (immune to 1-sample upward ADC spikes
         // and gradual ~20-35mV TP4054 thermal-regulation foldback).
@@ -1800,24 +1795,21 @@ void update_battery_reading(bool force_immediate) {
         // If waking the screen causes an instant >= 15mV sag below EMA, Q3 is ON (battery powering backlight -> NOT on USB!)
         bool wake_sag = (disp_woke_on && drop_below_ema >= 15);
 
-        if (is_usb_full) {
-            unplug_peak_streak = 0;
-            // Once full, TP4054 shuts off its charger FET and lets BAT+ relax gently down to ~4100mV.
-            // Stay calmly in USB FULL unless unplugged (sustained drop below EMA, wake sag, or discharge below 4090mV).
-            if (sharp_drop || wake_sag || raw_mv < USB_FULL_STANDBY_MIN_MV) {
-                is_usb_charging = false;
-                is_usb_full = false;
-            }
-        } else if (raw_mv < USB_FULL_ENTER_MV) {
+        if (is_usb_full || raw_mv < USB_FULL_ENTER_MV) {
             if (peak_mv_while_charging > 0 && ((int)peak_mv_while_charging - (int)raw_mv) >= USB_UNPLUG_PEAK_MV) {
                 unplug_peak_streak++;
             } else {
                 unplug_peak_streak = 0;
             }
             bool dropped_from_peak = (unplug_peak_streak >= 3);
-            if (sharp_drop || dropped_from_peak || wake_sag) {
+            // Once full, TP4054 shuts off its charger FET and lets BAT+ relax gently down to ~4120mV.
+            // Exit FULL standby cleanly if unplugged (sustained EMA/peak drop, wake sag, or discharge below 4120mV).
+            bool below_standby_floor = (is_usb_full && raw_mv < USB_FULL_STANDBY_MIN_MV);
+            if (sharp_drop || dropped_from_peak || wake_sag || below_standby_floor) {
                 is_usb_charging = false;
                 is_usb_full = false;
+                unplug_drop_streak = 0;
+                unplug_peak_streak = 0;
             }
         } else {
             unplug_peak_streak = 0;
@@ -1826,9 +1818,9 @@ void update_battery_reading(bool force_immediate) {
         unplug_drop_streak = 0;
         unplug_peak_streak = 0;
         // Currently on battery power: unified USB plug-in detection for both Normal Mode and Charging Mode
-        if (raw_mv >= USB_HIGH_ENTER_MV) {
+        if (raw_mv >= USB_HIGH_ENTER_MV && (prev_raw_mv == 0 || (int)raw_mv >= (int)prev_raw_mv - 1)) {
             high_mv_streak++;
-            if (high_mv_streak >= 3) {
+            if (high_mv_streak >= 5) {
                 is_usb_charging = true;
             }
         } else {
@@ -3446,6 +3438,7 @@ void setup() {
     analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
     update_battery_reading(true);
     update_charging_led();
+    uint16_t boot_unloaded_mv = current_battery_mv;
     Serial.printf("[Battery] Hardware ADC (GPIO %d): %d%% (%dmV)\n",
                   BATTERY_ADC_PIN, current_battery_pct, current_battery_mv);
 
@@ -3547,6 +3540,13 @@ void setup() {
     last_activity_time = millis();
     ui_dirty = true;
     delay(400);
+
+    // Re-anchor battery baseline now that TFT backlight (75%) and Bluetooth A2DP load are active
+    update_battery_reading(true);
+    update_charging_led();
+    Serial.printf("[Battery] Post-boot ADC (load active): %d%% (%dmV, boot delta %+dmV)\n",
+                  current_battery_pct, current_battery_mv,
+                  (int)current_battery_mv - (int)boot_unloaded_mv);
 }
 
 // =========================================================================
